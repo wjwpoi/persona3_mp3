@@ -1,0 +1,25 @@
+﻿Designator,Part,Layer,Mid X (mm),Mid Z (mm),Rotation (deg),Body W (mm),Body H (mm),Placement Notes
+J1,TYPE-C-31-M-12,Top,0.0,104.5,180,8.94,7.35,USB-C mouth flush at Z=108.20mm top edge
+U9,USBLC6-2SC6,Top,1.5,97.5,0,2.9,2.8,Right below USB-C D+/D- pins (>1.9mm clear of J1 & U2)
+J3,PJ-320D-SMT,Top,-13.1,101.1,180,5.5,14.2,Exact Rev 2.7 -X wing center inside Part 04 bore
+LED1,KT-0603R,Top,-12.6,93.4,0,1.6,0.8,Exposed below J3 on -X wing
+U2,CS43131-CNZR,Top,-3.8,89.5,0,5.0,5.0,Isolated analog zone right next to J3 (-X); L2 GND shields from J2!
+U5,TPS7A2018PDBVR,Top,-5.8,82.8,0,2.9,2.8,Dedicated 1V8_AVDD analog LDO beside CS43131
+U6,TPS7A2018PDBVR,Top,4.2,89.5,0,2.9,2.8,Dedicated 1V8_DVDD digital LDO for CS43131 VL/VD
+U7,SN74AVC4T245PWR,Top,3.8,82.5,90,5.0,6.4,3.3V->1.8V SAI I2S translator between U1 and U2
+U8,PCA9306DCUR,Top,-0.8,82.5,0,3.1,2.0,3.3V<->1.8V I2C1 translator between U1 and U2
+U1,STM32L496RGT6,Top,0.0,69.5,0,12.0,12.0,LQFP-64 centered cleanly inside 17.60mm board width
+Y1,X50328MSB2GI (8MHz),Top,-5.2,59.5,0,5.0,3.2,HSE 8MHz crystal close to PH0/PH1
+Y2,Q13FC13500004 (32.768kHz),Top,5.2,59.5,0,3.2,1.5,LSE 32.768kHz RTC crystal close to PC14/PC15
+U4,TLV62569DBVR,Top,-4.8,51.5,0,2.9,2.8,Synchronous 3V3_DIG Buck away from CS43131
+L1,SWPA3015S2R2NT,Top,0.0,51.5,0,3.0,3.0,2.2uH shielded buck inductor right beside U4
+Q1,AO3401A,Top,5.5,45.0,0,2.9,2.4,TFT Backlight PWM P-MOS
+Q3,AO3401A,Top,0.0,45.0,0,2.9,2.4,3V3_PERI (TFT+SD) Power Gate P-MOS
+Q2,AO3401A,Top,-5.2,45.0,0,2.9,2.4,Ideal-Diode VBAT/USB Power-Path ORing P-MOS
+U3,TP4056,Top,0.0,27.5,0,6.0,4.9,Battery charger at bottom end near LiPo leads
+J4,FPC-05F-8PH20,Top,0.0,34.75,0,7.6,4.6,Exact Rev 2.7 TFT FPC socket Z=34.0..35.5mm
+J2,TF-01A,Bottom,0.0,94.75,90,14.8,14.5,"NATIVE 90-DEG VERTICAL! Mouth at Z=102.0mm facing +Z, clears Part 04!"
+SW1,TS263065A,Top,13.8,38.0,0,3.0,2.6,Breakaway strip: Bottom key (Z=38mm)
+SW2,TS263065A,Top,13.8,46.0,0,3.0,2.6,Breakaway strip: Lower-mid key (Z=46mm)
+SW3,TS263065A,Top,13.8,54.0,0,3.0,2.6,Breakaway strip: Upper-mid key (Z=54mm)
+SW4,TS263065A,Top,13.8,62.0,0,3.0,2.6,"Breakaway strip: Top key (Z=62mm, natural untwisted order!)"

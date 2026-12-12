@@ -310,6 +310,72 @@ def _triangulate_polygon_with_holes(outer, holes=()):
         a, b, c = loop[idx[0]], loop[idx[1]], loop[idx[2]]
         if abs(_cross2(a, b, c)) > 1e-11:
             tris.append((a, b, c))
+    return _delaunay_flip_2d(tris)
+
+
+def _tri_min_sin2(a, b, c):
+    ab2 = (b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2
+    bc2 = (c[0] - b[0]) ** 2 + (c[1] - b[1]) ** 2
+    ca2 = (a[0] - c[0]) ** 2 + (a[1] - c[1]) ** 2
+    if ab2 < 1e-18 or bc2 < 1e-18 or ca2 < 1e-18:
+        return 0.0
+    cr = _cross2(a, b, c)
+    if cr <= 1e-14:
+        return 0.0
+    c2 = cr * cr
+    return min(c2 / (ab2 * ca2), c2 / (ab2 * bc2), c2 / (bc2 * ca2))
+
+
+def _delaunay_flip_2d(tris, max_passes=40):
+    """
+    Lawson edge-flip optimization preserving boundary edges 1-to-1 while maximizing
+    minimum triangle angle across interior diagonals (eliminates extreme sliver faces).
+    """
+    tris = list(tris)
+    if len(tris) < 2:
+        return tris
+    for _ in range(max_passes):
+        edge_map = {}
+        for ti, tri in enumerate(tris):
+            for k in range(3):
+                a, b = tri[k], tri[(k + 1) % 3]
+                if a == b:
+                    continue
+                key = (a, b) if a < b else (b, a)
+                edge_map.setdefault(key, []).append((ti, a, b, tri[(k + 2) % 3]))
+        flipped = False
+        used = set()
+        for key, inc in edge_map.items():
+            if len(inc) != 2:
+                continue
+            (t0, a0, b0, c0), (t1, a1, b1, c1) = inc
+            if t0 in used or t1 in used:
+                continue
+            # Require opposite half-edge orientation: (a0, b0) and (b0, a0)
+            if not (a0 == b1 and b0 == a1):
+                continue
+            if c0 == c1:
+                continue
+            diag_key = (c0, c1) if c0 < c1 else (c1, c0)
+            if diag_key in edge_map:
+                continue
+            # Check strict convexity of quad (a0, c1, b0, c0) so new tris (c0, a0, c1) & (c1, b0, c0) are CCW
+            if (
+                _cross2(c0, a0, c1) <= 1e-10
+                or _cross2(a0, c1, c0) <= 1e-10
+                or _cross2(c1, b0, c0) <= 1e-10
+            ):
+                continue
+            cur_min = min(_tri_min_sin2(a0, b0, c0), _tri_min_sin2(b0, a0, c1))
+            new_min = min(_tri_min_sin2(c0, a0, c1), _tri_min_sin2(c1, b0, c0))
+            if new_min > cur_min * 1.002 + 1e-7:
+                tris[t0] = (c0, a0, c1)
+                tris[t1] = (c1, b0, c0)
+                used.add(t0)
+                used.add(t1)
+                flipped = True
+        if not flipped:
+            break
     return tris
 
 
@@ -557,11 +623,14 @@ def _rounded_rect_sdf(px, py, cx, cy, half_w, half_h, rc):
 # ============================================================================
 def generate_part1_cnc_main_shell():
     """
-    Part 1 (Rev 2.7): CNC 6061 Aluminum Main Barrel (Z=18.0..92.5mm, OD=24.0mm, ID=21.40mm)
+    Part 1 (Rev 2.8): Screw-Free CNC 6061 Aluminum Main Barrel (Z=18.0..92.5mm, OD=24.0mm, ID=21.40mm)
+    - 100% smooth exterior (zero M1.6 screw holes):
+      * Top internal 360deg catch groove (Z=89.50..91.50mm, R_IN=10.70->11.05mm, >=0.95mm wall) locks Part 04 detent cords.
+      * Bottom internal dual Bayonet L-slots (Z=18.00..22.05mm at 90deg/270deg, R_IN=10.70->11.15mm, >=0.85mm wall)
+        accept & twist-lock Part 05 lugs cleanly with zero external fasteners.
     - Orthogonal front flat chord (|x| <= 8.1584mm): R0.55mm corner viewport (15.00x56.50mm, clears 14.80x55.30 TFT AA)
       and R1.00mm CNC-machinable rabbet pocket (15.80x58.52mm outer / 15.76x58.48mm floor, +0.16mm/side vs lens for anodize+edge tol) down to 1.076mm aluminum shelf (Y=+6.924..+8.00mm).
-    - Deduplicated u_steps (>= 1e-4 spacing -> eliminates 40000:1 sliver triangles).
-    - Rear spine (|x| <= 2.50mm): rounded pill button slots (3.50x4.00mm R1.50mm) & M1.6 holes (Z=20.0 & Z=90.5mm).
+    - Rear spine (|x| <= 2.50mm): rounded pill button slots (3.50x4.00mm R1.50mm).
     """
     R_OUT = 12.00
     R_IN = 10.70
@@ -573,6 +642,7 @@ def generate_part1_cnc_main_shell():
     T_IN_R = math.atan2(Y_IN_FLAT, X_SEAM)
     T_IN_L = math.pi - T_IN_R
     X_SPINE = 2.50
+    t_bot_r_in = 2.0 * math.pi - math.acos(X_SPINE / R_IN)
 
     def x_to_u_front(x):
         return 0.25 * (X_SEAM - x) / (2.0 * X_SEAM)
@@ -580,11 +650,17 @@ def generate_part1_cnc_main_shell():
     def x_to_u_rear(x):
         return 0.50 + 0.25 * (x + X_SPINE) / (2.0 * X_SPINE)
 
+    bay_front_u = [
+        0.25 * (math.radians(deg) - T_IN_R) / (T_IN_L - T_IN_R)
+        for deg in (80.5, 82.0, 98.0, 99.5, 118.5, 120.0)
+        if T_IN_R <= math.radians(deg) <= T_IN_L
+    ]
     raw_u_front = (
         [0.25 * i / 48 for i in range(49)]
         + [x_to_u_front(7.92), x_to_u_front(7.88), x_to_u_front(-7.88), x_to_u_front(-7.92), x_to_u_front(7.50), x_to_u_front(-7.50)]
         + [x_to_u_front(6.90 + 1.00 * k / 8) for k in range(8)]
         + [x_to_u_front(-(6.90 + 1.00 * k / 8)) for k in range(8)]
+        + bay_front_u
     )
     u_front = []
     for uv in sorted(raw_u_front):
@@ -592,16 +668,31 @@ def generate_part1_cnc_main_shell():
             u_front.append(uv)
 
     u_left = [0.25 + 0.25 * i / 36 for i in range(1, 36)]
+    bay_rear_u = [
+        x_to_u_rear(R_IN * math.cos(math.radians(deg)))
+        for deg in (260.5, 262.0, 278.0, 279.5)
+        if abs(R_IN * math.cos(math.radians(deg))) <= X_SPINE
+    ]
     raw_u_rear = (
         [0.50 + 0.25 * i / 24 for i in range(25)]
         + [x_to_u_rear(xv) for xv in (-1.75, -1.50, -1.15, -0.85, 0.85, 1.15, 1.50, 1.75)]
+        + bay_rear_u
     )
     u_rear = []
     for uv in sorted(raw_u_rear):
         if not u_rear or abs(uv - u_rear[-1]) > 4e-4:
             u_rear.append(uv)
 
-    u_right = [0.75 + 0.25 * i / 36 for i in range(1, 36)]
+    bay_right_u = [
+        0.75 + 0.25 * (math.radians(deg) - t_bot_r_in) / (2.0 * math.pi + T_IN_R - t_bot_r_in)
+        for deg in (298.5, 300.0)
+        if math.radians(deg) > t_bot_r_in
+    ]
+    raw_u_right = [0.75 + 0.25 * i / 36 for i in range(1, 36)] + bay_right_u
+    u_right = []
+    for uv in sorted(raw_u_right):
+        if not u_right or abs(uv - u_right[-1]) > 4e-4:
+            u_right.append(uv)
     u_steps = u_front + u_left + u_rear + u_right + [1.0]
 
     btn_z_fine = []
@@ -609,13 +700,13 @@ def generate_part1_cnc_main_shell():
         btn_z_fine += [bz - 2.00 + 0.20 * k for k in range(21)]
 
     raw_z = (
-        [18.00, 18.30, 19.15, 20.85, 22.30, 22.85, 23.40, 23.95, 24.50, 26.17, 26.21]
+        [18.00, 18.30, 19.95, 20.15, 21.85, 22.05, 22.30, 22.85, 23.40, 23.95, 24.50, 26.17, 26.21]
         + [26.33 + 0.14 * k for k in range(11)]  # covers rabbet R1.0 + viewport R0.55
         + [32.0, 36.0]
         + btn_z_fine
         + [68.0, 76.0]
         + [83.17 + 0.14 * k for k in range(11)]  # covers top rabbet/viewport fillets
-        + [84.69, 84.73, 86.00, 86.55, 87.10, 87.65, 88.20, 89.65, 91.35, 92.00, 92.50]
+        + [84.69, 84.73, 86.00, 86.55, 87.10, 87.65, 88.20, 89.50, 89.70, 91.30, 91.50, 92.00, 92.50]
     )
     z_steps = []
     for zv in sorted(raw_z):
@@ -672,6 +763,37 @@ def generate_part1_cnc_main_shell():
             t = t_bot_r + (2.0 * math.pi + T_OUT_R - t_bot_r) * f
             return (rb * math.cos(t), rb * math.sin(t))
 
+    def _bayonet_slot_factor(z, th):
+        if z > 22.05:
+            return 0.0
+        best = 0.0
+        for th_c in (0.5 * math.pi, 1.5 * math.pi):
+            deg = math.degrees((th - th_c + math.pi) % (2.0 * math.pi) - math.pi)
+            # Axial entry channel: deg in [-8..+8] (ramped 1.5 deg), z in [18.00..21.85] (ramped to 22.05)
+            if -9.5 <= deg <= 9.5:
+                if abs(deg) <= 8.0:
+                    ft_e = 1.0
+                else:
+                    ft_e = max(0.0, (9.5 - abs(deg)) / 1.5)
+                fz_e = 1.0 if z <= 21.85 else max(0.0, (22.05 - z) / 0.20)
+                best = max(best, ft_e * fz_e)
+            # Circumferential twist-lock track: deg in [+8..+30] (ramped 1.5 deg), z in [20.15..21.85]
+            if 6.5 <= deg <= 31.5 and 19.95 <= z <= 22.05:
+                if 8.0 <= deg <= 30.0:
+                    ft_t = 1.0
+                elif deg < 8.0:
+                    ft_t = max(0.0, (deg - 6.5) / 1.5)
+                else:
+                    ft_t = max(0.0, (31.5 - deg) / 1.5)
+                if 20.15 <= z <= 21.85:
+                    fz_t = 1.0
+                elif z < 20.15:
+                    fz_t = max(0.0, (z - 19.95) / 0.20)
+                else:
+                    fz_t = max(0.0, (22.05 - z) / 0.20)
+                best = max(best, ft_t * fz_t)
+        return best
+
     def inner_xy(z, u):
         t_bot_l = math.pi + math.acos(X_SPINE / R_IN)
         t_bot_r = 2.0 * math.pi - math.acos(X_SPINE / R_IN)
@@ -681,18 +803,36 @@ def generate_part1_cnc_main_shell():
             t_arc = T_IN_R + (T_IN_L - T_IN_R) * frac
             px_arc, py_arc = R_IN * math.cos(t_arc), R_IN * math.sin(t_arc)
             ff = flat_factor(z)
-            return ((1.0 - ff) * px_arc + ff * x, (1.0 - ff) * py_arc + ff * Y_IN_FLAT)
+            px, py = (1.0 - ff) * px_arc + ff * x, (1.0 - ff) * py_arc + ff * Y_IN_FLAT
         elif u < 0.50 - 1e-9:
             f = (u - 0.25) / 0.25
             t = T_IN_L + (t_bot_l - T_IN_L) * f
-            return (R_IN * math.cos(t), R_IN * math.sin(t))
+            px, py = R_IN * math.cos(t), R_IN * math.sin(t)
         elif u <= 0.75 + 1e-9:
             x = -X_SPINE + 2.0 * X_SPINE * ((u - 0.50) / 0.25)
-            return (x, -math.sqrt(max(0.0, R_IN * R_IN - x * x)))
+            px, py = x, -math.sqrt(max(0.0, R_IN * R_IN - x * x))
         else:
             f = (u - 0.75) / 0.25
             t = t_bot_r + (2.0 * math.pi + T_IN_R - t_bot_r) * f
-            return (R_IN * math.cos(t), R_IN * math.sin(t))
+            px, py = R_IN * math.cos(t), R_IN * math.sin(t)
+
+        if z <= 22.05 or z >= 89.50:
+            th = math.atan2(py, px) % (2.0 * math.pi)
+            r = R_IN
+            if z <= 22.05:
+                r = R_IN + 0.45 * _bayonet_slot_factor(z, th)
+            elif 89.50 < z < 91.50:
+                if 89.70 <= z <= 91.30:
+                    fz = 1.0
+                elif z < 89.70:
+                    fz = max(0.0, (z - 89.50) / 0.20)
+                else:
+                    fz = max(0.0, (91.50 - z) / 0.20)
+                r = R_IN + 0.35 * fz
+            if r != R_IN:
+                scale = r / R_IN
+                return (px * scale, py * scale)
+        return (px, py)
 
     def is_cutout(z, u):
         if 27.20 <= z <= 83.70 and u <= 0.25:
@@ -705,9 +845,6 @@ def generate_part1_cnc_main_shell():
             for bz in (38.0, 46.0, 54.0, 62.0):
                 # Pill slot: 3.50 x 4.00mm, corner R1.50mm (cuts cleanly w/ Φ3.0mm CNC endmill)
                 if _rounded_rect_sdf(x, z, 0.0, bz, 1.75, 2.00, 1.50) <= 0.0:
-                    return True
-            if abs(x) <= 0.85:
-                if (19.15 <= z <= 20.85) or (89.65 <= z <= 91.35):
                     return True
         return False
 
@@ -789,11 +926,11 @@ def _pill_loop_split(cx, bz, hw, hh, rc, alpha_split, split_z=None, split_x=None
     return pts
 
 
-def _build_pill_button_runner(col_xs, with_crossbars=False):
+def _build_pill_button_runner(col_xs, with_crossbars=False, bzs=(38.0, 46.0, 54.0, 62.0)):
     """
     Builds a single-manifold analytical watertight rear pill button strip / ladder runner
     using dogbone top/bottom retaining ears (minimum wall thickness >= 0.52mm everywhere):
-    - Each button centers at (cx, bz) for cx in col_xs, bz in (38.0, 46.0, 54.0, 62.0).
+    - Each button centers at (cx, bz) for cx in col_xs, bz in bzs.
     - Dogbone Top/Bottom Ears: EAR_HW=2.15 (4.30mm wide, >=0.52mm thick at R_FLANGE=10.62mm vs
       Y_RAIL_IN=-9.88mm) sitting at |z-bz| in [1.48, 2.45], clear outside SW1..4 3.00x2.60mm
       body & leads (|dz|<=1.30mm) and overlapping behind 01's 3.50x4.00mm slots by >=0.40mm.
@@ -804,7 +941,7 @@ def _build_pill_button_runner(col_xs, with_crossbars=False):
     - Dual-column runner (with_crossbars=True): joins Col L (-4.20) & Col R (+4.20) via crossbars
       at z=42.0±0.65 and z=58.0±0.65 (4.10mm open air between columns) as a hole-free 1-shell mesh.
     """
-    BZS = (38.0, 46.0, 54.0, 62.0)
+    BZS = tuple(bzs)
     EAR_HW = 2.15
     BTN_HH = 2.45
     DZ_SPLIT = 1.48
@@ -1089,11 +1226,11 @@ def _build_pill_button_runner(col_xs, with_crossbars=False):
     # Emit Bottom End Ears, Joint Pieces, and Top End Ears
     for cx in col_xs:
         emit_flange_piece(ear_bottom_end_pts(cx, BZS[0]), [(cx, BZS[0], False)])
-        emit_flange_piece(ear_top_end_pts(cx, BZS[3]), [(cx, BZS[3], True)])
+        emit_flange_piece(ear_top_end_pts(cx, BZS[-1]), [(cx, BZS[-1], True)])
 
     if not with_crossbars:
         cx = col_xs[0]
-        for k in range(3):
+        for k in range(len(BZS) - 1):
             emit_flange_piece(
                 i_joint_pts(cx, BZS[k], BZS[k + 1]),
                 [(cx, BZS[k], True), (cx, BZS[k + 1], False)],
@@ -1153,13 +1290,16 @@ def _build_pill_button_runner(col_xs, with_crossbars=False):
 
 def generate_part3_rear_pill_buttons():
     """
-    Part 3 (Rev 2.7): Rear (-Y) Analytical Pill Button Strip (1-set for assembly + 2-set runner for SLA print).
+    Part 3 (Rev 2.7/2.8): Rear (-Y) Analytical Pill Button Strip (1-set for assembly, 2-set runner, + standalone single button).
     """
     tris_1set = _build_pill_button_runner((0.0,), with_crossbars=False)
     write_binary_stl("03_rear_pill_button_strip_silver.stl", tris_1set, "P3R_REV2_7_REAR_BUTTONS")
 
     tris_2sets = _build_pill_button_runner((-4.20, +4.20), with_crossbars=True)
     write_binary_stl("03_rear_pill_button_2sets_runner_silver.stl", tris_2sets, "P3R_REV2_7_REAR_BUTTONS_2SETS_RUNNER")
+
+    tris_single = _build_pill_button_runner((0.0,), with_crossbars=False, bzs=(0.0,))
+    write_binary_stl("03_single_pill_button.stl", tris_single, "P3R_REV2_8_SINGLE_PILL_BUTTON")
     return tris_1set
 
 
@@ -1209,10 +1349,11 @@ def _circle_circle_intersections(cx, cy, r_c, r0):
 
 def generate_part4_top_navy_collar_and_lanyard():
     """
-    Part 4 (Rev 2.7): Dark-Navy Anodized Collar (Single Watertight Manifold, Shells=1!)
+    Part 4 (Rev 2.8): Screw-Free Dark-Navy Anodized Collar (Single Watertight Manifold, Shells=1!)
     - Barrel Z=92.50..117.50mm (25.0mm -> Cap/Mid = 0.336), Centered Lanyard Lug Z=117.50..122.00mm (hr=1.00mm).
-    - Split 4.0mm bottom spigot (Z=88.50..92.50mm, OD=21.20/ID=19.00mm): +Y arc [42°..138°] + -Y arc [222°..318°] w/ circular Φ1.28mm M1.6 bore
-      (leaves ±X open so ESP32-S3-Zero & J2 TF-01A SD card never collide with spigot wall!).
+    - Split 4.0mm bottom spigot (Z=88.50..92.50mm, OD=21.20/ID=18.70mm, R_SPIGOT_IN=9.35):
+      +Y arc [42°..138°] + -Y arc [222°..318°] w/ closed-end silicone-detent pockets (60..120deg & 240..300deg,
+      depth 0.40mm -> R=10.20mm, remaining wall 0.85mm) replacing external M1.6 screw holes.
     - Sculpted `-X` shoulder bulge (Z=92.50..109.40mm, X_min=-18.85mm, Y∈[-3.55,+8.20], R2.95mm) enclosing enlarged pocket
       (X∈[-17.15, 2.00], Y∈[-1.75, +6.50], Rev 2.6 R1.30mm corners -> CNC Φ2.5mm cutter & >=+0.35mm clearance to Φ7.40mm bore, Main PCB -X Wing & PJ-320D-SMT
       at cx=-13.10, cy=+2.40). Bottom at Z=92.50mm is 100% OPEN into pocket!
@@ -1225,7 +1366,7 @@ def generate_part4_top_navy_collar_and_lanyard():
     R_GROOVE_IN = 6.00
     R_MAIN_IN = 10.20
     R_OUT = 12.00
-    R_SPIGOT_IN = 9.50
+    R_SPIGOT_IN = 9.35
     R_SPIGOT_OUT = 10.60
 
     # Key angular landmarks (radians in [0, 2pi))
@@ -1233,10 +1374,7 @@ def generate_part4_top_navy_collar_and_lanyard():
     SPIGOT_F1 = math.radians(138.0)
     SPIGOT_R0 = math.radians(222.0)
     SPIGOT_R1 = math.radians(318.0)
-    D_M16_PATCH = math.asin(0.95 / R_SPIGOT_IN)  # Square patch around circular Φ1.28mm M1.6 bore
-    M16_A0 = 1.5 * math.pi - D_M16_PATCH
-    M16_MID = 1.5 * math.pi
-    M16_A1 = 1.5 * math.pi + D_M16_PATCH
+    DETENT_LMs = [math.radians(a) for a in (60.0, 62.0, 118.0, 120.0, 240.0, 242.0, 298.0, 300.0)]
 
     TH_BULGE_A = math.pi - math.asin(8.20 / R_OUT)
     TH_BULGE_B = math.pi + math.asin(3.55 / R_OUT)
@@ -1254,9 +1392,9 @@ def generate_part4_top_navy_collar_and_lanyard():
         return max(R_MAIN_IN, _ray_rounded_rect_from_inside(0.0, 0.0, ct, st, -17.15, 2.00, -1.75, 6.50, 1.30))
 
     landmarks = [
-        SPIGOT_F0, SPIGOT_F1, SPIGOT_R0, SPIGOT_R1, M16_A0, M16_MID, M16_A1,
+        SPIGOT_F0, SPIGOT_F1, SPIGOT_R0, SPIGOT_R1,
         TH_BULGE_A, TH_BULGE_B, TH_POCK_A, TH_POCK_B, TH_GRVIN_A, TH_GRVIN_B,
-    ]
+    ] + DETENT_LMs
     # Build canonical angle grid `thetas` preserving every landmark cleanly (zero collinear micro-steps on X=-18.85 flat)
     flat_t0 = math.atan2(5.25, -18.85) % (2.0 * math.pi)
     flat_t1 = math.atan2(-0.60, -18.85) % (2.0 * math.pi)
@@ -1270,8 +1408,6 @@ def generate_part4_top_navy_collar_and_lanyard():
     lms = sorted(x % (2.0 * math.pi) for x in landmarks)
     kept_grid = []
     for tv in sorted(x % (2.0 * math.pi) for x in grid_thetas):
-        if M16_A0 - 6e-3 <= tv <= M16_A1 + 6e-3:
-            continue
         if any(min(abs(tv - lm), 2.0 * math.pi - abs(tv - lm)) < 6e-3 for lm in lms):
             continue
         if not kept_grid or abs(tv - kept_grid[-1]) > 6e-3:
@@ -1284,16 +1420,16 @@ def generate_part4_top_navy_collar_and_lanyard():
     # Enforce EXACT coordinate pinning on analytical landmark angles so all boundary junctions coincide identically
     i_sf0, i_sf1 = idx_of(SPIGOT_F0), idx_of(SPIGOT_F1)
     i_sr0, i_sr1 = idx_of(SPIGOT_R0), idx_of(SPIGOT_R1)
-    i_m0, i_mm, i_m1 = idx_of(M16_A0), idx_of(M16_MID), idx_of(M16_A1)
     i_ba, i_bb = idx_of(TH_BULGE_A), idx_of(TH_BULGE_B)
     i_pa, i_pb = idx_of(TH_POCK_A), idx_of(TH_POCK_B)
     i_ga, i_gb = idx_of(TH_GRVIN_A), idx_of(TH_GRVIN_B)
     thetas[i_sf0], thetas[i_sf1] = SPIGOT_F0, SPIGOT_F1
     thetas[i_sr0], thetas[i_sr1] = SPIGOT_R0, SPIGOT_R1
-    thetas[i_m0], thetas[i_mm], thetas[i_m1] = M16_A0, M16_MID, M16_A1
     thetas[i_ba], thetas[i_bb] = TH_BULGE_A, TH_BULGE_B
     thetas[i_pa], thetas[i_pb] = TH_POCK_A, TH_POCK_B
     thetas[i_ga], thetas[i_gb] = TH_GRVIN_A, TH_GRVIN_B
+    for lm in DETENT_LMs:
+        thetas[idx_of(lm)] = lm
 
     n_th = len(thetas)
 
@@ -1386,10 +1522,33 @@ def generate_part4_top_navy_collar_and_lanyard():
     tris = []
 
     # ------------------------------------------------------------------
-    # ZONE 1: Split 4.0mm Spigot (Z = 88.50 .. 92.50mm) + Seamless Junction at Z = 92.50mm
+    # ZONE 1: Split 4.0mm Spigot (Z = 88.50 .. 92.50mm) w/ Closed Silicone-Detent Pockets + Seamless Junction at Z = 92.50mm
     # ------------------------------------------------------------------
-    def _emit_spigot_arc(i_start, i_end, is_rear=False):
-        z_sp = [88.50, 89.55, 91.45, 92.50]
+    def r_spigot_outer(z, t):
+        if z <= 89.70 or z >= 91.30:
+            return R_SPIGOT_OUT
+        if 89.85 <= z <= 91.15:
+            fz = 1.0
+        elif z < 89.85:
+            fz = (z - 89.70) / 0.15
+        else:
+            fz = (91.30 - z) / 0.15
+
+        deg = math.degrees(t) % 360.0
+        ft = 0.0
+        for a_lo, a_in_lo, a_in_hi, a_hi in ((60.0, 62.0, 118.0, 120.0), (240.0, 242.0, 298.0, 300.0)):
+            if a_lo <= deg <= a_hi:
+                if a_in_lo <= deg <= a_in_hi:
+                    ft = 1.0
+                elif deg < a_in_lo:
+                    ft = (deg - a_lo) / 2.0
+                else:
+                    ft = (a_hi - deg) / 2.0
+                break
+        return R_SPIGOT_OUT - 0.40 * fz * ft
+
+    def _emit_spigot_arc(i_start, i_end):
+        z_sp = [88.50, 89.70, 89.85, 91.15, 91.30, 92.50]
         nz_s = len(z_sp) - 1
         # Collect contiguous theta indices wrapping around 0
         arc_indices = list(range(i_start, i_end + 1))
@@ -1398,23 +1557,19 @@ def generate_part4_top_navy_collar_and_lanyard():
         def cell_solid(iz, ic):
             return 0 <= iz < nz_s and 0 <= ic < n_arc_cells
 
-        def is_m16_patch(iz, ic):
-            if not is_rear or iz != 1:
-                return False
-            i0, i1 = arc_indices[ic], arc_indices[ic + 1]
-            return i0 >= i_m0 and i1 <= i_m1
-
         for iz in range(nz_s):
             z0, z1 = z_sp[iz], z_sp[iz + 1]
             for ic in range(n_arc_cells):
-                if not cell_solid(iz, ic) or is_m16_patch(iz, ic):
+                if not cell_solid(iz, ic):
                     continue
                 t0 = thetas[arc_indices[ic]]
                 t1 = thetas[arc_indices[ic + 1]]
-                po00 = (R_SPIGOT_OUT * math.cos(t0), R_SPIGOT_OUT * math.sin(t0), z0)
-                po01 = (R_SPIGOT_OUT * math.cos(t1), R_SPIGOT_OUT * math.sin(t1), z0)
-                po10 = (R_SPIGOT_OUT * math.cos(t0), R_SPIGOT_OUT * math.sin(t0), z1)
-                po11 = (R_SPIGOT_OUT * math.cos(t1), R_SPIGOT_OUT * math.sin(t1), z1)
+                r00, r01 = r_spigot_outer(z0, t0), r_spigot_outer(z0, t1)
+                r10, r11 = r_spigot_outer(z1, t0), r_spigot_outer(z1, t1)
+                po00 = (r00 * math.cos(t0), r00 * math.sin(t0), z0)
+                po01 = (r01 * math.cos(t1), r01 * math.sin(t1), z0)
+                po10 = (r10 * math.cos(t0), r10 * math.sin(t0), z1)
+                po11 = (r11 * math.cos(t1), r11 * math.sin(t1), z1)
                 pi00 = (R_SPIGOT_IN * math.cos(t0), R_SPIGOT_IN * math.sin(t0), z0)
                 pi01 = (R_SPIGOT_IN * math.cos(t1), R_SPIGOT_IN * math.sin(t1), z0)
                 pi10 = (R_SPIGOT_IN * math.cos(t0), R_SPIGOT_IN * math.sin(t0), z1)
@@ -1431,44 +1586,37 @@ def generate_part4_top_navy_collar_and_lanyard():
                 if ic < n_arc_cells - 1 and not cell_solid(iz, ic + 1):
                     add_quad(tris, po01, pi01, pi11, po11)
 
-        if is_rear:
-            emit_spigot_circular_hole_patch(
-                tris, R_SPIGOT_IN, R_SPIGOT_OUT,
-                89.55, 91.45, M16_A0, M16_MID, M16_A1,
-                z_c=90.50, r_hole=0.64, n_circ=16,
-            )
-
         # Planar end-caps of arc at t_start (ic=0, facing -theta) and t_end (ic=n_arc_cells, facing +theta),
         # splitting the top Z=92.50 edge cleanly at R_MAIN_IN=10.20mm for degree-2 edge match!
         for is_end, i_t in ((False, i_start), (True, i_end)):
             ct, st = math.cos(thetas[i_t]), math.sin(thetas[i_t])
-            p_in_bot = (R_SPIGOT_IN * ct, R_SPIGOT_IN * st, 88.50)
-            p_out_bot = (R_SPIGOT_OUT * ct, R_SPIGOT_OUT * st, 88.50)
+            for k in range(nz_s - 1):
+                za, zb = z_sp[k], z_sp[k + 1]
+                pia = (R_SPIGOT_IN * ct, R_SPIGOT_IN * st, za)
+                pib = (R_SPIGOT_IN * ct, R_SPIGOT_IN * st, zb)
+                poa = (R_SPIGOT_OUT * ct, R_SPIGOT_OUT * st, za)
+                pob = (R_SPIGOT_OUT * ct, R_SPIGOT_OUT * st, zb)
+                if is_end:
+                    add_quad(tris, pia, pib, pob, poa)
+                else:
+                    add_quad(tris, pia, poa, pob, pib)
+            z_pen = z_sp[-2]
+            p_in_pen = (R_SPIGOT_IN * ct, R_SPIGOT_IN * st, z_pen)
+            p_out_pen = (R_SPIGOT_OUT * ct, R_SPIGOT_OUT * st, z_pen)
             p_in_top = (R_SPIGOT_IN * ct, R_SPIGOT_IN * st, 92.50)
             p_mid_top = (R_MAIN_IN * ct, R_MAIN_IN * st, 92.50)
             p_out_top = (R_SPIGOT_OUT * ct, R_SPIGOT_OUT * st, 92.50)
-            # Also match intermediate z steps along vertical end wall so zero T-junctions occur!
-            p_in_1 = (R_SPIGOT_IN * ct, R_SPIGOT_IN * st, 89.55)
-            p_out_1 = (R_SPIGOT_OUT * ct, R_SPIGOT_OUT * st, 89.55)
-            p_in_2 = (R_SPIGOT_IN * ct, R_SPIGOT_IN * st, 91.45)
-            p_out_2 = (R_SPIGOT_OUT * ct, R_SPIGOT_OUT * st, 91.45)
             if is_end:
-                # End face at theta = t_end faces +theta: (+r x +z = -theta -> reversed uses +z then +r)
-                add_quad(tris, p_in_bot, p_in_1, p_out_1, p_out_bot)
-                add_quad(tris, p_in_1, p_in_2, p_out_2, p_out_1)
-                tris.append((p_in_2, p_in_top, p_mid_top))
-                tris.append((p_in_2, p_mid_top, p_out_top))
-                tris.append((p_in_2, p_out_top, p_out_2))
+                tris.append((p_in_pen, p_in_top, p_mid_top))
+                tris.append((p_in_pen, p_mid_top, p_out_top))
+                tris.append((p_in_pen, p_out_top, p_out_pen))
             else:
-                # Start face at theta = t_start faces -theta (+r x +z = -theta)
-                add_quad(tris, p_in_bot, p_out_bot, p_out_1, p_in_1)
-                add_quad(tris, p_in_1, p_out_1, p_out_2, p_in_2)
-                tris.append((p_in_2, p_mid_top, p_in_top))
-                tris.append((p_in_2, p_out_top, p_mid_top))
-                tris.append((p_in_2, p_out_2, p_out_top))
+                tris.append((p_in_pen, p_mid_top, p_in_top))
+                tris.append((p_in_pen, p_out_top, p_mid_top))
+                tris.append((p_in_pen, p_out_pen, p_out_top))
 
-    _emit_spigot_arc(i_sf0, i_sf1, is_rear=False)
-    _emit_spigot_arc(i_sr0, i_sr1, is_rear=True)
+    _emit_spigot_arc(i_sf0, i_sf1)
+    _emit_spigot_arc(i_sr0, i_sr1)
 
     # Z = 92.50mm Junction Ring matching outer/inner walls cleanly across all n_th angular segments!
     for i in range(n_th):
@@ -1652,37 +1800,55 @@ def generate_part4_top_navy_collar_and_lanyard():
 
 
 # ============================================================================
-# Part 5: Bottom Dome Cap (Rev 2.7 Circular Φ1.280mm M1.6 Pilot Bore)
+# Part 5: Bottom Dome Cap (Rev 2.8 Screw-Free Bayonet Twist-Lock Lugs)
 # ============================================================================
 def generate_part5_bottom_rounded_dome_cap():
     """
-    Part 5 (Rev 2.7): Closed Half-Ellipsoid Bullet Dome Cap (Z=0.0..22.0mm)
-    - True cylindrical 4.0mm spigot (Z=18.00..22.0mm, OD=21.20mm, ID=19.00mm -> ZERO cone flare & 0.000mm seam overlap w/ 01!)
-    - Explicit 16-gon circular Φ1.280mm radial bore on -Y spine at Z=20.0mm (R=0.64mm at r_in=9.50mm).
+    Part 5 (Rev 2.8): Screw-Free Closed Half-Ellipsoid Bullet Dome Cap (Z=0.0..22.0mm)
+    - True cylindrical 4.0mm spigot (Z=18.00..22.0mm, OD=21.20mm, ID=19.00mm -> ZERO cone flare & 0.000mm seam overlap w/ 01!).
+    - Dual symmetric radial bayonet lugs at 90deg / 270deg (Z=20.25..21.85mm, R=10.60->11.00mm, +/-5deg flat / +/-6.5deg ramp):
+      enters 01's bottom internal L-slots cleanly and twist-locks ~18deg clockwise with zero external screws.
     """
     z_steps = [
         0.00, 0.15, 0.50, 1.00, 2.20, 2.80, 4.00, 5.50, 7.20, 9.00, 11.00, 12.50, 13.50,
-        17.70, 17.98, 18.00, 19.05, 20.95, 22.00
+        17.70, 17.98, 18.00, 20.25, 20.40, 21.70, 21.85, 22.00
     ]
 
-    d_patch = math.asin(0.95 / 9.50)
-    t_m0 = 1.5 * math.pi - d_patch
-    t_mid = 1.5 * math.pi
-    t_m1 = 1.5 * math.pi + d_patch
-    raw_t = [2.0 * math.pi * i / 144 for i in range(145)] + [t_m0, t_mid, t_m1]
+    lug_lms = [math.radians(a) for a in (83.5, 85.0, 95.0, 96.5, 263.5, 265.0, 275.0, 276.5)]
+    raw_t = [2.0 * math.pi * i / 144 for i in range(145)]
+    kept = []
+    for tv in raw_t:
+        if any(abs(tv - lm) < 4e-3 for lm in lug_lms):
+            continue
+        kept.append(tv)
     u_steps = []
-    for tv in sorted(raw_t):
-        if tv < 2.0 * math.pi - 1e-4 and abs(tv - t_m0) > 1e-6 and abs(tv - t_mid) > 1e-6 and abs(tv - t_m1) > 1e-6:
-            if t_m0 - 6e-3 <= tv <= t_m1 + 6e-3:
-                continue
+    for tv in sorted(kept + lug_lms):
         if not u_steps or abs(tv - u_steps[-1]) > 1e-6:
             u_steps.append(tv)
     if u_steps[-1] < 2.0 * math.pi - 1e-6:
         u_steps.append(2.0 * math.pi)
 
+    def bayonet_lug_factor(z, theta):
+        if z <= 20.25 or z >= 21.85:
+            return 0.0
+        if 20.40 <= z <= 21.70:
+            fz = 1.0
+        elif z < 20.40:
+            fz = (z - 20.25) / 0.15
+        else:
+            fz = (21.85 - z) / 0.15
+
+        ft = 0.0
+        for th_c in (0.5 * math.pi, 1.5 * math.pi):
+            deg = abs(math.degrees((theta - th_c + math.pi) % (2.0 * math.pi) - math.pi))
+            if deg <= 6.5:
+                ft = 1.0 if deg <= 5.0 else (6.5 - deg) / 1.5
+                break
+        return fz * ft
+
     def r_outer(z, theta):
         if z >= 18.00 - 1e-9:
-            return 10.60
+            return 10.60 + 0.40 * bayonet_lug_factor(z, theta)
         if z > 17.98:
             t = (z - 17.98) / 0.02
             return 11.72 + t * (10.60 - 11.72)
@@ -1701,14 +1867,8 @@ def generate_part5_bottom_rounded_dome_cap():
         u = (13.50 - z) / 11.30
         return 9.50 * math.sqrt(max(0.0, 1.0 - u * u))
 
-    def is_m16_patch(z_mid, t_mid_cell):
-        return 19.05 <= z_mid <= 20.95 and t_m0 <= t_mid_cell <= t_m1
-
-    tris = make_perforated_tube(r_outer, r_inner, z_steps, u_steps=u_steps, is_patch_fn=is_m16_patch)
-    emit_spigot_circular_hole_patch(
-        tris, 9.50, 10.60, 19.05, 20.95, t_m0, t_mid, t_m1, z_c=20.00, r_hole=0.64, n_circ=16
-    )
-    write_binary_stl("05_bottom_rounded_dome_cap_silver.stl", tris, "P3R_REV2_7_BULLET_DOME")
+    tris = make_perforated_tube(r_outer, r_inner, z_steps, u_steps=u_steps)
+    write_binary_stl("05_bottom_rounded_dome_cap_silver.stl", tris, "P3R_REV2_8_BULLET_DOME")
     return tris
 
 

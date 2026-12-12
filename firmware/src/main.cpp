@@ -14,11 +14,15 @@
 #include <algorithm>
 #include <SPI.h>
 #include <SD.h>
+#include "sd_diskio.h"
 #include <Update.h>
 #include <Preferences.h>
 #include "esp_sleep.h"
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
+#include "soc/gpio_sig_map.h"
+#include "soc/gpio_struct.h"
+#include "esp_rom_gpio.h"
 #include <LovyanGFX.hpp>
 #include "Audio.h"
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
@@ -26,6 +30,7 @@
 #include "USBMSC.h"
 #endif
 #include "p3r_ui_assets.h"
+#include "p3r_cjk_font.h"
 
 // ============================================================================
 // LOVYANGFX 2.25" 76x284 ST7789P3 BAR IPS/TFT CONFIGURATION (SPI2 / FSPI)
@@ -40,8 +45,8 @@ public:
         {
             auto cfg = _bus_instance.config();
             cfg.spi_host = SPI2_HOST;
-            cfg.spi_mode = 3; // ST7789P3 requires SPI Mode 3 (CPOL=1, CPHA=1) when CS is tied LOW
-            cfg.freq_write = 40000000;
+            cfg.spi_mode = 3; // ST7789P3 with CS tied LOW strictly requires SPI Mode 3 (glitch-free handoff in setup)
+            cfg.freq_write = 40000000; // 40MHz halves pushSprite SPI blocking time for stutter-free audio
             cfg.freq_read  = 16000000;
             cfg.spi_3wire  = false;
             cfg.use_lock   = true;
@@ -142,7 +147,7 @@ static volatile bool trackDecodedValid = false;
 static uint32_t trackActiveDecodeMs = 0;
 static uint32_t lastTrackActivePollMs = 0;
 static bool suppressInitialK4Hold = false;
-static uint8_t currentVolume = 16; // 0..21
+static uint8_t currentVolume = 10; // 0..21
 static uint32_t elapsedSec = 96;   // Starts at 01:36 ("Burn My Dread")
 static uint32_t prevElapsedSec = 96;
 static uint32_t lastTickMs = 0;
@@ -151,21 +156,52 @@ static uint32_t lastUserActivityMs = 0;
 static bool volOverlayActive = false;
 static uint32_t volOverlayExpireMs = 0;
 static bool isDisplaySleeping = false;
+static bool alwaysOnDisplay = false;
 static bool uiDirty = true;
+static String toastLine1 = "";
+static String toastLine2 = "";
+static uint32_t toastExpireMs = 0;
 static uint32_t vbatMv = 0;
 static bool vbatValid = false;
 static uint8_t batFillPx = 18;
+static constexpr uint8_t  P3R_TFT_BRIGHTNESS     = 135;    // Crisp & battery-friendly IPS brightness
+static constexpr uint32_t P3R_SCREEN_SLEEP_MS    = 10000;  // 10s screen idle timeout
+static constexpr uint32_t P3R_PAUSE_DEEPSLEEP_MS = 180000; // 3-min pause auto deep sleep (<0.05mA)
+
 static uint32_t lastBatSampleMs = 0;
 static uint8_t lowBatStreak = 0;
+static uint32_t pausedSinceMs = 0;
 
 // NVS persistence state (debounced + saved before sleep/USB reboot)
 static bool nvsDirty = false;
 static uint32_t lastNvsChangeMs = 0;
-static uint8_t savedVolume = 16;
+static uint8_t savedVolume = 10;
 static uint8_t savedEQIdx = 0;
 static uint8_t savedUIMode = 0;
 static bool savedShuffle = false;
+static bool savedAlwaysOn = false;
 static uint16_t savedTrack = 0;
+static uint16_t savedFolderIdx = 0;
+static size_t currentFolderIdx = 0;
+static uint32_t savedResumePos = 0;
+static uint32_t pendingResumePos = 0;
+static uint8_t sleepTimerMinutes = 0; // 0=OFF, 30, 60, 90
+static uint32_t sleepTimerDeadlineMs = 0;
+static uint32_t currentCpuMhz = 240;
+
+static constexpr uint32_t fnv1a32(const char* s, uint32_t h = 2166136261UL) {
+    return (*s == '\0') ? h : fnv1a32(s + 1, (h ^ (uint8_t)(*s)) * 16777619UL);
+}
+static constexpr uint32_t P3R_BUILD_SIG = fnv1a32(__DATE__ " " __TIME__);
+RTC_NOINIT_ATTR static uint32_t rtcOtaWakeMagic;
+static constexpr uint32_t P3R_OTA_WAKE_MAGIC = 0x5033524FUL;
+
+static void showStatusToast(const char* l1, const char* l2, uint32_t nowMs, uint32_t durMs = 1200) {
+    toastLine1 = l1 ? String(l1) : "";
+    toastLine2 = l2 ? String(l2) : "";
+    toastExpireMs = nowMs + durMs;
+    uiDirty = true;
+}
 
 struct DynamicTrack {
     String path;
@@ -173,7 +209,22 @@ struct DynamicTrack {
     uint32_t fallbackSec;
 };
 
+struct FolderPlaylist {
+    String dirPath;
+    String displayName;
+    std::vector<DynamicTrack> tracks;
+};
+
+static std::vector<FolderPlaylist> folderPlaylists;
 static std::vector<DynamicTrack> playlist;
+
+static void setSafeCpuFreq(uint32_t targetMhz) {
+    if (targetMhz != 160 && targetMhz != 80) targetMhz = 160;
+    if (currentCpuMhz != targetMhz) {
+        setCpuFrequencyMhz(targetMhz);
+        currentCpuMhz = targetMhz;
+    }
+}
 
 // Whole-Screen Vertical Page-Roll State (60fps Ease-Out Cubic across 76px height)
 static bool isPageRolling = false;
@@ -280,14 +331,36 @@ static String stripTrackPrefix(const String& rawPath) {
     return name;
 }
 
-static String fitTitleToWidth(const String& title, int32_t maxWidthPx) {
-    canvas.setFont(&fonts::FreeSansBold12pt7b);
+static bool hasNonAscii(const String& s) {
+    for (size_t i = 0; i < s.length(); i++) {
+        if ((uint8_t)s[i] >= 0x80) return true;
+    }
+    return false;
+}
+
+static void popLastUtf8Char(String& s) {
+    if (s.isEmpty()) return;
+    while (!s.isEmpty()) {
+        uint8_t c = (uint8_t)s[s.length() - 1];
+        s.remove(s.length() - 1);
+        if ((c & 0xC0) != 0x80) break; // Stop once leading byte of codepoint is removed
+    }
+}
+
+static const lgfx::IFont* selectFontForText(const String& s, const lgfx::IFont* asciiFont) {
+    return hasNonAscii(s) ? (const lgfx::IFont*)&P3R_CJK_FONT : asciiFont;
+}
+
+static String fitTitleToWidth(const String& title, int32_t maxWidthPx,
+                              const lgfx::IFont* asciiFont = &fonts::FreeSansBold12pt7b) {
+    canvas.setFont(selectFontForText(title, asciiFont));
     if (canvas.textWidth(title) <= maxWidthPx) {
         return title;
     }
     String trimmed = title;
-    while (trimmed.length() > 1) {
-        trimmed.remove(trimmed.length() - 1);
+    while (!trimmed.isEmpty()) {
+        popLastUtf8Char(trimmed);
+        if (trimmed.isEmpty()) break;
         String candidate = trimmed + "...";
         if (canvas.textWidth(candidate) <= maxWidthPx) {
             return candidate;
@@ -318,28 +391,79 @@ static void scanDirectoryForAudio(const char* dirPath, std::vector<String>& outP
     dir.close();
 }
 
-void scanSDPlaylist() {
-    playlist.clear();
+static void addFolderIfNonEmpty(const String& dirPath, const String& displayName) {
     std::vector<String> paths;
+    scanDirectoryForAudio(dirPath.c_str(), paths);
+    if (paths.empty()) return;
+
+    std::sort(paths.begin(), paths.end(), [](const String& a, const String& b) {
+        String ba = getBasename(a);
+        String bb = getBasename(b);
+        ba.toLowerCase();
+        bb.toLowerCase();
+        return ba < bb;
+    });
+
+    FolderPlaylist fp;
+    fp.dirPath = dirPath;
+    fp.displayName = displayName;
+    for (const String& p : paths) {
+        DynamicTrack trk;
+        trk.path = p;
+        trk.displayTitle = fitTitleToWidth(stripTrackPrefix(p), 210);
+        trk.fallbackSec = 180;
+        fp.tracks.push_back(trk);
+    }
+    folderPlaylists.push_back(fp);
+}
+
+void scanSDPlaylist() {
+    folderPlaylists.clear();
+    playlist.clear();
 
     if (sdMounted) {
-        scanDirectoryForAudio("/", paths);
-        if (SD.exists("/music")) {
-            scanDirectoryForAudio("/music", paths);
+        addFolderIfNonEmpty("/", "MAIN");
+
+        std::vector<String> subDirs;
+        File root = SD.open("/");
+        if (root && root.isDirectory()) {
+            while (true) {
+                File entry = root.openNextFile();
+                if (!entry) break;
+                if (entry.isDirectory()) {
+                    String base = getBasename(String(entry.name()));
+                    if (!base.isEmpty() && !base.startsWith(".") &&
+                        !base.equalsIgnoreCase("System Volume Information") &&
+                        !base.equalsIgnoreCase("$RECYCLE.BIN") &&
+                        !base.equalsIgnoreCase("FOUND.000")) {
+                        subDirs.push_back(base);
+                    }
+                }
+                entry.close();
+            }
+            root.close();
         }
-        std::sort(paths.begin(), paths.end(), [](const String& a, const String& b) {
-            String ba = getBasename(a);
-            String bb = getBasename(b);
-            ba.toLowerCase();
-            bb.toLowerCase();
-            return ba < bb;
+
+        std::sort(subDirs.begin(), subDirs.end(), [](const String& a, const String& b) {
+            String la = a;
+            String lb = b;
+            la.toLowerCase();
+            lb.toLowerCase();
+            return la < lb;
         });
-        for (const String& p : paths) {
-            DynamicTrack trk;
-            trk.path = p;
-            trk.displayTitle = fitTitleToWidth(stripTrackPrefix(p), 210);
-            trk.fallbackSec = 180;
-            playlist.push_back(trk);
+
+        for (const String& subName : subDirs) {
+            String disp = subName;
+            if (!hasNonAscii(disp)) {
+                disp.toUpperCase();
+            }
+            disp = fitTitleToWidth(disp, 180, &fonts::FreeSans9pt7b);
+            addFolderIfNonEmpty("/" + subName, disp);
+        }
+
+        if (!folderPlaylists.empty()) {
+            currentFolderIdx = (savedFolderIdx < folderPlaylists.size()) ? savedFolderIdx : 0;
+            playlist = folderPlaylists[currentFolderIdx].tracks;
         }
     }
 
@@ -368,6 +492,20 @@ size_t pickNextTrackIndex(int8_t dir) {
     return (currentTrackIdx == 0) ? (count - 1) : (currentTrackIdx - 1);
 }
 
+static String lastAudioDiag = "";
+static uint8_t lastFailCode = 0;
+static String lastFileHex = "";
+
+void audio_info(const char *info) {
+    if (info && info[0]) {
+        if (strncmp(info, "Closing audio file", 18) == 0 ||
+            strncmp(info, "buffers freed", 13) == 0) {
+            return;
+        }
+        lastAudioDiag = String(info);
+    }
+}
+
 void audio_eof_mp3(const char *info) {
     (void)info;
     trackFinishedFlag = true;
@@ -383,9 +521,12 @@ static void saveSettingsToNVS(bool force = false) {
     if (!force && (millis() - lastNvsChangeMs < 2500)) return;
 
     uint16_t curTrk = (uint16_t)currentTrackIdx;
+    uint16_t curFld = (uint16_t)currentFolderIdx;
     uint8_t curUi = (uint8_t)currentUIMode;
     if (savedVolume != currentVolume || savedEQIdx != currentEQIdx ||
-        savedUIMode != curUi || savedShuffle != isShuffleMode || savedTrack != curTrk) {
+        savedUIMode != curUi || savedShuffle != isShuffleMode ||
+        savedAlwaysOn != alwaysOnDisplay || savedTrack != curTrk ||
+        savedFolderIdx != curFld || savedResumePos != pendingResumePos) {
         if (p3rPrefs.begin("p3r", false)) {
             if (savedVolume != currentVolume) {
                 p3rPrefs.putUChar("vol", currentVolume);
@@ -403,9 +544,21 @@ static void saveSettingsToNVS(bool force = false) {
                 p3rPrefs.putBool("shuf", isShuffleMode);
                 savedShuffle = isShuffleMode;
             }
+            if (savedAlwaysOn != alwaysOnDisplay) {
+                p3rPrefs.putBool("aon", alwaysOnDisplay);
+                savedAlwaysOn = alwaysOnDisplay;
+            }
             if (savedTrack != curTrk) {
                 p3rPrefs.putUShort("trk", curTrk);
                 savedTrack = curTrk;
+            }
+            if (savedFolderIdx != curFld) {
+                p3rPrefs.putUShort("fld", curFld);
+                savedFolderIdx = curFld;
+            }
+            if (savedResumePos != pendingResumePos) {
+                p3rPrefs.putULong("pos", pendingResumePos);
+                savedResumePos = pendingResumePos;
             }
             p3rPrefs.end();
         }
@@ -415,6 +568,7 @@ static void saveSettingsToNVS(bool force = false) {
 
 static void handleAudioTrackFailure() {
     audio.stopSong();
+    pendingResumePos = 0;
     trackFinishedFlag = false;
     trackFailurePending = false;
     consecutiveReadErrors++;
@@ -429,13 +583,47 @@ static void handleAudioTrackFailure() {
     }
 }
 
-void triggerTrackSwitch(size_t newIdx, int8_t dir, bool recordNvs = true) {
+static constexpr uint32_t TRACK_FADE_IN_FRAMES = 1323; // ~30ms @ 44.1kHz
+static volatile uint32_t trackFadeInDone = TRACK_FADE_IN_FRAMES;
+static volatile uint16_t liveAudioPeak = 0;
+static bool i2sPausedMuted = false;
+
+static inline void ensureI2SUnmuted() {
+    if (i2sPausedMuted) {
+        i2s_zero_dma_buffer(I2S_NUM_0);
+        i2s_start(I2S_NUM_0);
+        i2sPausedMuted = false;
+    }
+}
+
+static void captureCurrentResumePos() {
+    if (currentMode == MODE_SD_HIFI_PLAYER && sdMounted && trackDecodedValid &&
+        !playlist.empty() && currentTrackIdx < playlist.size() &&
+        !playlist[currentTrackIdx].path.isEmpty()) {
+        uint32_t fp = audio.getFilePos();
+        uint32_t bf = audio.inBufferFilled();
+        uint32_t curPos = (fp > bf) ? (fp - bf) : 0;
+        if (curPos > 4096) {
+            pendingResumePos = curPos;
+        }
+    }
+}
+
+void triggerTrackSwitch(size_t newIdx, int8_t dir, bool recordNvs = true, uint32_t resumePos = 0) {
     if (playlist.empty()) return;
+    setSafeCpuFreq(160);
+    ensureI2SUnmuted();
+    if (currentMode == MODE_SD_HIFI_PLAYER && audio.isRunning()) {
+        audio.stopSong();
+        delay(15); // Zero I2S DMA buffer cleanly before SD open to eliminate track-switch crackle
+    }
     newIdx = newIdx % playlist.size();
     prevTrackIdx = currentTrackIdx;
     prevElapsedSec = elapsedSec;
     currentTrackIdx = newIdx;
+    pendingResumePos = resumePos;
     isPlaying = true;
+    pausedSinceMs = 0;
     rollDirection = dir;
     rollProgress = 0.0f;
     isPageRolling = !isDisplaySleeping;
@@ -443,6 +631,9 @@ void triggerTrackSwitch(size_t newIdx, int8_t dir, bool recordNvs = true) {
     trackFailurePending = false;
     trackDecodedValid = false;
     trackActiveDecodeMs = 0;
+    lastAudioDiag = "";
+    lastFailCode = 0;
+    lastFileHex = "";
     uiDirty = true;
     uint32_t nowMs = millis();
     lastTrackActivePollMs = nowMs;
@@ -452,7 +643,9 @@ void triggerTrackSwitch(size_t newIdx, int8_t dir, bool recordNvs = true) {
 
     if (currentMode == MODE_SD_HIFI_PLAYER && sdMounted && !playlist[currentTrackIdx].path.isEmpty()) {
         elapsedSec = 0;
-        if (!audio.connecttoFS(SD, playlist[currentTrackIdx].path.c_str())) {
+        trackFadeInDone = 0;
+        if (!audio.connecttoFS(SD, playlist[currentTrackIdx].path.c_str(), resumePos)) {
+            lastFailCode = 1;
             handleAudioTrackFailure();
         } else {
             sdReadErrState = false;
@@ -465,6 +658,26 @@ void triggerTrackSwitch(size_t newIdx, int8_t dir, bool recordNvs = true) {
             : 0;
     }
     lastTickMs = nowMs;
+}
+
+static void switchToNextFolder(uint32_t nowMs) {
+    if (folderPlaylists.size() <= 1) {
+        String msg = folderPlaylists.empty()
+            ? String("NO FOLDERS")
+            : (folderPlaylists[0].displayName + " (1 ONLY)");
+        showStatusToast("F O L D E R", msg.c_str(), nowMs, 1200);
+        return;
+    }
+    currentFolderIdx = (currentFolderIdx + 1) % folderPlaylists.size();
+    playlist = folderPlaylists[currentFolderIdx].tracks;
+    currentTrackIdx = 0;
+    prevTrackIdx = 0;
+    consecutiveReadErrors = 0;
+    sdReadErrState = false;
+    triggerTrackSwitch(0, +1, true);
+    String msg = folderPlaylists[currentFolderIdx].displayName + " (" + String(playlist.size()) + ")";
+    showStatusToast("F O L D E R", msg.c_str(), nowMs, 1400);
+    markNvsDirty(nowMs);
 }
 
 // ============================================================================
@@ -487,7 +700,7 @@ void playHelloBootAnimation() {
     static const int16_t CHAR_X[6]   = {36,  76,  116, 152, 188, 232};
 
     for (int frame = 0; frame <= 24; frame++) {
-        uint8_t bright = (uint8_t)constrain(16 + (frame * 164) / 24, 16, 180);
+        uint8_t bright = (uint8_t)constrain(12 + (frame * (P3R_TFT_BRIGHTNESS - 12)) / 24, 12, P3R_TFT_BRIGHTNESS);
         int16_t revealW = (frame * 284) / 24;
 
         canvas.fillScreen(bg);
@@ -507,7 +720,7 @@ void playHelloBootAnimation() {
         tft.setBrightness(bright);
         delay(22);
     }
-    tft.setBrightness(160); // Crisp & battery-friendly IPS brightness
+    tft.setBrightness(P3R_TFT_BRIGHTNESS); // Crisp & battery-friendly IPS brightness
     delay(650);
 }
 
@@ -534,15 +747,38 @@ void drawShuffleIcon(int x, int y, uint16_t ink) {
     canvas.fillTriangle(x + 15, y + 8, x + 15, y + 12, x + 18, y + 10, ink);
 }
 
-static volatile uint16_t liveAudioPeak = 0;
-
 void audio_process_extern(int16_t* buff, uint16_t len, bool *continueI2S) {
     *continueI2S = true;
     if (!buff || len == 0) return;
     trackDecodedValid = true;
     consecutiveReadErrors = 0;
+
+    uint8_t ch = audio.getChannels();
+    if (ch < 1 || ch > 2) ch = 2;
+
+    if (trackFadeInDone < TRACK_FADE_IN_FRAMES) {
+        uint32_t done = trackFadeInDone;
+        for (uint16_t i = 0; i < len; i++) {
+            if (done < TRACK_FADE_IN_FRAMES) {
+                int32_t gainQ12 = (int32_t)((done * 4096U) / TRACK_FADE_IN_FRAMES);
+                uint32_t base = (uint32_t)i * ch;
+                buff[base] = (int16_t)(((int32_t)buff[base] * gainQ12) >> 12);
+                if (ch == 2) {
+                    buff[base + 1] = (int16_t)(((int32_t)buff[base + 1] * gainQ12) >> 12);
+                }
+                done++;
+            }
+        }
+        trackFadeInDone = done;
+    }
+
+    if (isDisplaySleeping && trackFadeInDone >= TRACK_FADE_IN_FRAMES) {
+        return; // Zero wasted CPU peak-metering work while screen is off
+    }
+
     uint16_t peak = 0;
-    for (uint16_t i = 0; i < len; i += 8) {
+    uint32_t totalSamples = (uint32_t)len * ch;
+    for (uint32_t i = 0; i < totalSamples; i += 8) {
         int32_t s = buff[i];
         uint16_t a = (uint16_t)(s < 0 ? -s : s);
         if (a > peak) peak = a;
@@ -565,11 +801,12 @@ void updateAudioReactiveBars(uint32_t nowMs) {
 }
 
 void drawSingleFullPage(size_t trkIdx, uint32_t timeSec, int16_t yOff, uint16_t bg, uint16_t ink) {
-    // 1. Top-Left: Large Track Title (1:1 P3R OP scale on 284x76)
+    // 1. Top-Left: Large Track Title (1:1 P3R OP scale on 284x76, auto-switches to 16px CN+JA font on non-ASCII)
     canvas.setTextColor(ink, bg);
-    canvas.setFont(&fonts::FreeSansBold12pt7b);
-    const char* title = (trkIdx < playlist.size()) ? playlist[trkIdx].displayTitle.c_str() : "";
-    canvas.drawString(title, 10, 10 + yOff);
+    const String titleStr = (trkIdx < playlist.size()) ? playlist[trkIdx].displayTitle : String("");
+    bool isCjkTitle = hasNonAscii(titleStr);
+    canvas.setFont(selectFontForText(titleStr, &fonts::FreeSansBold12pt7b));
+    canvas.drawString(titleStr, 10, (isCjkTitle ? 13 : 10) + yOff);
 
     // 2. Top-Right: Shuffle (⇄) or Sequential Loop (↻) + Battery Icon
     if (isShuffleMode) {
@@ -594,8 +831,15 @@ void drawSingleFullPage(size_t trkIdx, uint32_t timeSec, int16_t yOff, uint16_t 
     snprintf(timeBuf, sizeof(timeBuf), "%02lu:%02lu", (unsigned long)(timeSec / 60), (unsigned long)(timeSec % 60));
     canvas.drawString(timeBuf, 28, 49 + yOff);
 
-    // 4. Bottom-Right: "VOL" label + 8 Audio-Reactive / Volume Bars
+    // 4. Bottom-Right: Optional Sleep Timer badge + "VOL" label + 8 Audio-Reactive / Volume Bars
     canvas.setFont(&fonts::Font0);
+    if (sleepTimerMinutes > 0 && sleepTimerDeadlineMs != 0) {
+        int32_t remMs = (int32_t)(sleepTimerDeadlineMs - millis());
+        uint32_t remMin = (remMs > 0) ? (((uint32_t)remMs + 59999UL) / 60000UL) : 1;
+        char zBuf[12];
+        snprintf(zBuf, sizeof(zBuf), "Z%lu", (unsigned long)remMin);
+        canvas.drawString(zBuf, 162, 56 + yOff);
+    }
     canvas.drawString("VOL", 196, 56 + yOff);
     bool showVolLevel = volOverlayActive;
     for (int i = 0; i < 8; i++) {
@@ -634,10 +878,33 @@ void renderP3ROpeningExactUI() {
 
     if (sdReadErrState) {
         canvas.setTextColor(ink, bg);
-        canvas.setFont(&fonts::FreeSansBold12pt7b);
-        canvas.drawString("S D   R E A D   E R R", 24, 16);
-        canvas.setFont(&fonts::FreeSans9pt7b);
-        canvas.drawString("CHECK AUDIO FILES", 46, 46);
+        canvas.setFont(&fonts::FreeSansBold9pt7b);
+        String hdr = "ERR C:" + String(lastFailCode) + " P:" + String(psramFound() ? 1 : 0) + " N:" + String(playlist.size());
+        canvas.drawString(hdr, 6, 2);
+
+        canvas.setFont(&fonts::Font0);
+        String msg = lastAudioDiag.length() ? lastAudioDiag : String("connecttoFS=false");
+        canvas.drawString(msg.substring(0, std::min<size_t>(msg.length(), 44)), 6, 24);
+        if (msg.length() > 44) {
+            canvas.drawString(msg.substring(44, std::min<size_t>(msg.length(), 88)), 6, 36);
+        }
+        if (lastFileHex.length()) {
+            canvas.drawString(lastFileHex.substring(0, std::min<size_t>(lastFileHex.length(), 44)), 6, 50);
+        }
+        if (!playlist.empty()) {
+            String fp = playlist[0].path;
+            canvas.drawString(fp.substring(0, std::min<size_t>(fp.length(), 44)), 6, 62);
+        }
+        canvas.pushSprite(0, 0);
+        return;
+    }
+
+    if (toastExpireMs != 0 && (int32_t)(millis() - toastExpireMs) < 0) {
+        canvas.setTextColor(ink, bg);
+        canvas.setFont(selectFontForText(toastLine1, &fonts::FreeSansBold12pt7b));
+        canvas.drawString(toastLine1, 20, 14);
+        canvas.setFont(selectFontForText(toastLine2, &fonts::FreeSans9pt7b));
+        canvas.drawString(toastLine2, 20, 46);
         canvas.pushSprite(0, 0);
         return;
     }
@@ -683,7 +950,7 @@ void mountUSBMSCOnBoot() {
         usbMscActive = true;
     }
     renderP3ROpeningExactUI();
-    tft.setBrightness(160);
+    tft.setBrightness(P3R_TFT_BRIGHTNESS);
 }
 
 void requestUSBDiskReboot() {
@@ -698,6 +965,9 @@ void requestUSBDiskReboot() {
     canvas.drawString("REBOOTING...", 74, 46);
     canvas.pushSprite(0, 0);
 
+    setSafeCpuFreq(160);
+    captureCurrentResumePos();
+    nvsDirty = true;
     audio.stopSong();
     SD.end();
     sdMounted = false;
@@ -741,16 +1011,7 @@ void exitUSBDiskModeSafely() {
 
 static bool pendingDeepSleep = false;
 
-static void enterDeepSleepPowerOff() {
-    saveSettingsToNVS(true);
-    tft.setBrightness(0);
-    tft.sleep();
-    audio.stopSong();
-    if (sdMounted) {
-        SD.end();
-        sdMounted = false;
-    }
-
+static void finishDeepSleepPowerOff() {
     // Float peripheral pins before cutting 3V3_PERI to prevent phantom backfeeding
     const int periPins[] = {
         PIN_TFT_MOSI, PIN_TFT_SCLK, PIN_TFT_DC, PIN_TFT_BLK, PIN_VBAT_ADC,
@@ -779,8 +1040,27 @@ static void enterDeepSleepPowerOff() {
     esp_deep_sleep_start();
 }
 
+static void enterPostFlashDeepSleep() {
+    finishDeepSleepPowerOff();
+}
+
+static void enterDeepSleepPowerOff() {
+    captureCurrentResumePos();
+    markNvsDirty(millis());
+    saveSettingsToNVS(true);
+    tft.setBrightness(0);
+    tft.sleep();
+    audio.stopSong();
+    if (sdMounted) {
+        SD.end();
+        sdMounted = false;
+    }
+    finishDeepSleepPowerOff();
+}
+
 static void updateBatteryTelemetry(uint32_t nowMs, bool force = false) {
-    if (!force && (nowMs - lastBatSampleMs < 2000)) return;
+    uint32_t intervalMs = isDisplaySleeping ? 15000UL : 2000UL;
+    if (!force && (nowMs - lastBatSampleMs < intervalMs)) return;
     lastBatSampleMs = nowMs;
 
     uint32_t mvSum = 0;
@@ -842,15 +1122,22 @@ struct BtnState {
 
 void handleSide4Buttons(uint32_t nowMs) {
     static BtnState b1, b2, b3, b4;
-    static uint32_t k4PendingTapMs = 0;
+    static uint8_t k4TapCount = 0;
+    static uint32_t k4LastTapMs = 0;
+    static bool k23ComboActive = false;
+    static bool k14ComboActive = false;
 
-    if (currentMode == MODE_SD_HIFI_PLAYER && k4PendingTapMs != 0 && (nowMs - k4PendingTapMs >= 300)) {
-        k4PendingTapMs = 0;
-        currentEQIdx = (currentEQIdx + 1) % 4;
-        const HiFiEQPreset& eq = P3R_HIFI_EQ_PRESETS[currentEQIdx];
-        audio.setTone(eq.bassDb, eq.midDb, eq.trebleDb);
-        uiDirty = true;
-        markNvsDirty(nowMs);
+    if (currentMode == MODE_SD_HIFI_PLAYER && k4TapCount > 0 && (nowMs - k4LastTapMs >= 320)) {
+        uint8_t taps = k4TapCount;
+        k4TapCount = 0;
+        k4LastTapMs = 0;
+        if (taps == 1) {
+            switchToNextFolder(nowMs);
+        } else if (taps == 2) {
+            isShuffleMode = !isShuffleMode;
+            uiDirty = true;
+            markNvsDirty(nowMs);
+        }
     }
 
     auto samplePressed = [](int pin) -> bool { return digitalRead(pin) == LOW; };
@@ -868,16 +1155,63 @@ void handleSide4Buttons(uint32_t nowMs) {
     if (p1 || p2 || p3 || p4) {
         lastUserActivityMs = nowMs;
         if (isDisplaySleeping) {
+            setSafeCpuFreq(160);
             isDisplaySleeping = false;
             tft.wakeup();
-            tft.setBrightness(160);
+            tft.setBrightness(P3R_TFT_BRIGHTNESS);
             uiDirty = true;
-            if (p1) { b1.down = true; b1.downMs = nowMs; b1.suppressRelease = true; }
-            if (p2) { b2.down = true; b2.downMs = nowMs; b2.suppressRelease = true; }
-            if (p3) { b3.down = true; b3.downMs = nowMs; b3.suppressRelease = true; }
-            if (p4) { b4.down = true; b4.downMs = nowMs; b4.suppressRelease = true; }
-            return;
+            // Fall through intentionally so the waking button also performs its own action
         }
+    }
+
+    // Simultaneous K2 + K3 press: Cycle Hi-Fi EQ preset without firing Next/Prev/Vol
+    if (currentMode == MODE_SD_HIFI_PLAYER && p2 && p3) {
+        if (!k23ComboActive) {
+            k23ComboActive = true;
+            currentEQIdx = (currentEQIdx + 1) % 4;
+            const HiFiEQPreset& eq = P3R_HIFI_EQ_PRESETS[currentEQIdx];
+            audio.setTone(eq.bassDb, eq.midDb, eq.trebleDb);
+            showStatusToast("H I - F I   E Q", eq.name, nowMs);
+            markNvsDirty(nowMs);
+        }
+        b2.down = true;
+        b2.suppressRelease = true;
+        b2.longHandled = true;
+        b3.down = true;
+        b3.suppressRelease = true;
+        b3.longHandled = true;
+    } else if (!p2 && !p3) {
+        k23ComboActive = false;
+    }
+
+    // Simultaneous K1 + K4 press: Cycle Sleep Timer (30 / 60 / 90 min / OFF)
+    if (currentMode == MODE_SD_HIFI_PLAYER && p1 && p4) {
+        if (!k14ComboActive) {
+            k14ComboActive = true;
+            if (sleepTimerMinutes == 0) sleepTimerMinutes = 30;
+            else if (sleepTimerMinutes == 30) sleepTimerMinutes = 60;
+            else if (sleepTimerMinutes == 60) sleepTimerMinutes = 90;
+            else sleepTimerMinutes = 0;
+
+            sleepTimerDeadlineMs = (sleepTimerMinutes > 0)
+                ? (nowMs + (uint32_t)sleepTimerMinutes * 60000UL)
+                : 0;
+            const char* msg = (sleepTimerMinutes == 30) ? "30 MIN AUTO OFF"
+                : (sleepTimerMinutes == 60) ? "60 MIN AUTO OFF"
+                : (sleepTimerMinutes == 90) ? "90 MIN AUTO OFF"
+                : "TIMER OFF";
+            showStatusToast("S L E E P   T I M E R", msg, nowMs, 1500);
+        }
+        b1.down = true;
+        b1.suppressRelease = true;
+        b1.longHandled = true;
+        b4.down = true;
+        b4.suppressRelease = true;
+        b4.longHandled = true;
+        k4TapCount = 0;
+        k4LastTapMs = 0;
+    } else if (!p1 && !p4) {
+        k14ComboActive = false;
     }
 
     // Button 1 (K1): Short = PLAY/PAUSE (or exit USB Disk Mode), Hold 2.5s = Deep Sleep Power-Off
@@ -890,6 +1224,8 @@ void handleSide4Buttons(uint32_t nowMs) {
             b1.longHandled = true;
             if (currentMode == MODE_SD_HIFI_PLAYER) {
                 pendingDeepSleep = true;
+                captureCurrentResumePos();
+                markNvsDirty(nowMs);
                 audio.stopSong();
                 uint16_t bg = getLcdBgColor();
                 uint16_t ink = getLcdInkColor();
@@ -928,7 +1264,23 @@ void handleSide4Buttons(uint32_t nowMs) {
                     return;
                 }
                 isPlaying = !isPlaying;
-                audio.pauseResume();
+                if (isPlaying) {
+                    setSafeCpuFreq(160);
+                    ensureI2SUnmuted();
+                    trackFadeInDone = 0;
+                    pausedSinceMs = 0;
+                    audio.pauseResume();
+                } else {
+                    captureCurrentResumePos();
+                    markNvsDirty(nowMs);
+                    pausedSinceMs = nowMs;
+                    audio.pauseResume();
+                    delay(10); // Flush zeroed DMA cleanly before stopping I2S clocks
+                    if (!i2sPausedMuted) {
+                        i2s_stop(I2S_NUM_0);
+                        i2sPausedMuted = true;
+                    }
+                }
                 lastTrackActivePollMs = nowMs;
                 uiDirty = true;
             }
@@ -1002,18 +1354,20 @@ void handleSide4Buttons(uint32_t nowMs) {
     }
 
     // Button 4 (K4):
-    // - Short single-click (<350ms): Cycle Hi-Fi DSP EQ Preset
-    // - Short double-click (<300ms): Toggle Sequential Loop vs. Shuffle
-    // - Medium press (350..1000ms): Toggle Anime Grey LCD / Official Cyan-Blue LCD
-    // - Long press (>=1000ms): Enter USB Flash Drive (reboot to MSC) or Exit USB Disk Mode
+    // - Short single-click (<1000ms): Switch Folder Playlist
+    // - Short double-click (<320ms): Toggle Sequential Loop vs. Shuffle
+    // - Short triple-click (<320ms): Toggle Always-On Display vs. 15s Auto-Sleep
+    // - Medium hold (1000..2999ms): Toggle Anime Grey LCD / Official Cyan-Blue LCD
+    // - Long hold (>=3000ms): Enter USB Flash Drive (reboot to MSC) or Exit USB Disk Mode
     if (p4) {
         if (!b4.down) {
             b4.down = true;
             b4.downMs = nowMs;
             b4.longHandled = false;
-        } else if (!b4.suppressRelease && !b4.longHandled && (nowMs - b4.downMs >= 1000)) {
+        } else if (!b4.suppressRelease && !b4.longHandled && (nowMs - b4.downMs >= 3000)) {
             b4.longHandled = true;
-            k4PendingTapMs = 0;
+            k4TapCount = 0;
+            k4LastTapMs = 0;
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
             if (currentMode == MODE_USB_FLASH_DRIVE) {
                 handleUSBButtonExitPrompt(nowMs);
@@ -1033,20 +1387,25 @@ void handleSide4Buttons(uint32_t nowMs) {
         b4.suppressRelease = false;
         b4.longHandled = false;
         if (!suppressed && !longDone && heldMs >= 30 && currentMode == MODE_SD_HIFI_PLAYER) {
-            if (heldMs > 350) {
-                k4PendingTapMs = 0;
+            if (heldMs >= 1000) {
+                k4TapCount = 0;
+                k4LastTapMs = 0;
                 currentUIMode = (currentUIMode == UI_P3R_ANIME_GREY_LCD)
                     ? UI_P3R_OFFICIAL_BLUE
                     : UI_P3R_ANIME_GREY_LCD;
                 uiDirty = true;
                 markNvsDirty(nowMs);
-            } else if (k4PendingTapMs != 0 && (nowMs - k4PendingTapMs < 300)) {
-                k4PendingTapMs = 0;
-                isShuffleMode = !isShuffleMode;
-                uiDirty = true;
-                markNvsDirty(nowMs);
             } else {
-                k4PendingTapMs = nowMs;
+                k4TapCount++;
+                if (k4TapCount >= 3) {
+                    k4TapCount = 0;
+                    k4LastTapMs = 0;
+                    alwaysOnDisplay = !alwaysOnDisplay;
+                    showStatusToast("D I S P L A Y", alwaysOnDisplay ? "ALWAYS ON" : "AUTO SLEEP 10S", nowMs);
+                    markNvsDirty(nowMs);
+                } else {
+                    k4LastTapMs = nowMs;
+                }
             }
         }
     }
@@ -1073,7 +1432,7 @@ void checkAndApplySDCardFirmwareUpdate() {
     canvas.setFont(&fonts::FreeSans9pt7b);
     canvas.drawString("DO NOT TURN OFF...", 50, 44);
     canvas.pushSprite(0, 0);
-    tft.setBrightness(160);
+    tft.setBrightness(P3R_TFT_BRIGHTNESS);
 
     if (Update.begin(updateSize)) {
         size_t written = Update.writeStream(updateBin);
@@ -1085,23 +1444,134 @@ void checkAndApplySDCardFirmwareUpdate() {
             canvas.drawString("U P D A T E   O K !", 34, 26);
             canvas.pushSprite(0, 0);
             delay(800);
+            rtcOtaWakeMagic = P3R_OTA_WAKE_MAGIC;
             ESP.restart();
         }
     }
     updateBin.close();
 }
 
+static void softStartPeripheralRail() {
+    // Limit Q3 (AO3401A) gate drive to 5mA and precharge 3V3_PERI (44uF..150uF) with gentle sub-us -> us pulses
+    // so 3V3_ALWAYS never dips below the ESP32-S3 2.44V brownout threshold on cold boot!
+    gpio_set_drive_capability((gpio_num_t)PIN_PERI_PWR_EN, GPIO_DRIVE_CAP_0);
+    const uint32_t mask = (1UL << PIN_PERI_PWR_EN);
+
+    // Stage 1: ~250ns..1.0us micro-pulses (40..160 cycles @ 160MHz) with 200us off-time
+    for (int stage = 0; stage < 6; stage++) {
+        uint32_t onCycles = 40U + (uint32_t)stage * 24U;
+        for (int n = 0; n < 45; n++) {
+            uint32_t start = xthal_get_ccount();
+            GPIO.out_w1tc = mask; // GP14 LOW -> Q3 gate nudged gently in current-limited region
+            while ((uint32_t)(xthal_get_ccount() - start) < onCycles) {
+                __asm__ __volatile__("nop");
+            }
+            GPIO.out_w1ts = mask; // GP14 HIGH -> Q3 OFF cleanly
+            delayMicroseconds(200);
+        }
+    }
+    // Stage 2: 2us..20us ramp as 3V3_PERI nears 3.2V
+    for (int us = 2; us <= 20; us += 2) {
+        for (int n = 0; n < 12; n++) {
+            GPIO.out_w1tc = mask;
+            delayMicroseconds(us);
+            GPIO.out_w1ts = mask;
+            delayMicroseconds(150);
+        }
+    }
+    // Stage 3: Hold steady ON
+    GPIO.out_w1tc = mask;
+    digitalWrite(PIN_PERI_PWR_EN, LOW);
+    gpio_set_drive_capability((gpio_num_t)PIN_PERI_PWR_EN, GPIO_DRIVE_CAP_2);
+}
+
+static void initST7789P3AfterGlitchFreePOR() {
+    tft.startWrite();
+    tft.writeCommand(0x01); // SWRESET
+    delay(150);
+    tft.writeCommand(0x11); // SLPOUT
+    delay(150);
+    tft.writeCommand(0x3A); // COLMOD: 16-bit RGB565
+    tft.writeData(0x55);
+    tft.writeCommand(0x21); // INVON
+    tft.writeCommand(0x13); // NORON
+    tft.writeCommand(0x29); // DISPON
+    delay(30);
+    tft.endWrite();
+
+    tft.setRotation(1);
+    tft.setColorDepth(16);
+    tft.invertDisplay(true);
+    tft.fillScreen(TFT_BLACK);
+}
+
 void setup() {
     gpio_hold_dis((gpio_num_t)PIN_PERI_PWR_EN);
     gpio_deep_sleep_hold_dis();
     rtc_gpio_deinit((gpio_num_t)PIN_BTN_PLAY_PAUSE);
+    btStop();
+    setSafeCpuFreq(160);
 
-    // Cold power-cycle 3V3_PERI via Q3 (AO3401A) so ST7789P3 & SD always get a clean POR
+    // Keep 3V3_PERI OFF while initializing SPI2, GDMA, and Light_PWM (latches SPI_CK_IDLE_EDGE=1 inside SPI2)
     pinMode(PIN_PERI_PWR_EN, OUTPUT);
     digitalWrite(PIN_PERI_PWR_EN, HIGH);
-    delay(25);
-    digitalWrite(PIN_PERI_PWR_EN, LOW);
-    delay(130); // Wait >=120ms for ST7789P3 POR RC (10k + 1uF) & TF card power-up settle
+
+    bool isOtaReboot = (rtcOtaWakeMagic == P3R_OTA_WAKE_MAGIC);
+    rtcOtaWakeMagic = 0;
+    pinMode(PIN_BTN_MODE_REPEAT, INPUT_PULLUP);
+    bool k4HeldNow = (digitalRead(PIN_BTN_MODE_REPEAT) == LOW);
+    if (p3rPrefs.begin("p3r", false)) {
+        uint32_t lastBld = p3rPrefs.getULong("bld", 0);
+        if (lastBld != P3R_BUILD_SIG) {
+            p3rPrefs.putULong("bld", P3R_BUILD_SIG);
+            p3rPrefs.end();
+            if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_EXT0 && !isOtaReboot && !k4HeldNow) {
+                enterPostFlashDeepSleep();
+            }
+        } else {
+            p3rPrefs.end();
+        }
+    }
+
+    tft.setBrightness(0); // Set brightness 0 before init() to avoid brief default-127 PWM flash
+    tft.init();
+
+    // True 0.00V discharge with zero ESD back-powering into 3V3_PERI or C11 (TFT_RST)
+    tft.setBrightness(255); // Drives inverted GP44 LOW (0V) without detaching LEDC PWM
+    esp_rom_gpio_connect_out_signal(PIN_TFT_SCLK, SIG_GPIO_OUT_IDX, false, false);
+    esp_rom_gpio_connect_out_signal(PIN_TFT_MOSI, SIG_GPIO_OUT_IDX, false, false);
+    const int pinsToLow[] = {
+        PIN_TFT_SCLK, PIN_TFT_MOSI, PIN_TFT_DC,
+        PIN_SD_CS, PIN_SD_MOSI, PIN_SD_SCK, PIN_SD_MISO,
+        PIN_I2S_BCK, PIN_I2S_WS, PIN_I2S_DOUT
+    };
+    for (int p : pinsToLow) {
+        pinMode(p, OUTPUT);
+        digitalWrite(p, LOW);
+    }
+    delay(350); // Allow 3V3_PERI & C11 (TFT_RST) to discharge fully to 0.00V
+
+    // Clean hardware RC POR while R14 (10k -> 3V3_PERI) brings SCLK smoothly HIGH with 3V3_PERI
+    tft.setBrightness(0); // Backlight OFF before power-up
+    pinMode(PIN_TFT_SCLK, INPUT);
+    // Release SD and I2S pins before 3V3_PERI turns ON so R8 pulls SD_CS HIGH and SD_MISO isn't shorted LOW
+    pinMode(PIN_SD_CS, INPUT);
+    pinMode(PIN_SD_MOSI, INPUT);
+    pinMode(PIN_SD_SCK, INPUT);
+    pinMode(PIN_SD_MISO, INPUT);
+    pinMode(PIN_I2S_BCK, INPUT);
+    pinMode(PIN_I2S_WS, INPUT);
+    pinMode(PIN_I2S_DOUT, INPUT);
+    softStartPeripheralRail(); // Soft-start 3V3_PERI ON (prevents brownout with 22uF..100uF bulk caps)
+    delay(180); // Clean RC POR complete; SCLK stays rock-steady HIGH
+
+    // Zero-glitch 1 -> 1 handoff back to SPI2 Mode 3
+    digitalWrite(PIN_TFT_SCLK, HIGH);
+    pinMode(PIN_TFT_SCLK, OUTPUT);
+    tft.startWrite();
+    tft.endWrite(); // Re-asserts SPI_CK_IDLE_EDGE=1 & SPI_UPDATE in SPI2 while GP9 is held HIGH
+    esp_rom_gpio_connect_out_signal(PIN_TFT_SCLK, FSPICLK_OUT_IDX, false, false);
+    esp_rom_gpio_connect_out_signal(PIN_TFT_MOSI, FSPID_OUT_IDX, false, false);
 
     pinMode(PIN_BTN_PLAY_PAUSE, INPUT_PULLUP);
     pinMode(PIN_BTN_NEXT, INPUT_PULLUP);
@@ -1117,37 +1587,55 @@ void setup() {
         if (reqUsbMsc) {
             p3rPrefs.putBool("usb_msc", false);
         }
-        savedVolume = constrain(p3rPrefs.getUChar("vol", 16), 0, 21);
+        savedVolume = constrain(p3rPrefs.getUChar("vol", 10), 0, 21);
         savedEQIdx = p3rPrefs.getUChar("eq", 0) % 4;
         savedUIMode = (p3rPrefs.getUChar("ui", (uint8_t)UI_P3R_ANIME_GREY_LCD) <= 1)
             ? p3rPrefs.getUChar("ui", (uint8_t)UI_P3R_ANIME_GREY_LCD)
             : (uint8_t)UI_P3R_ANIME_GREY_LCD;
         savedShuffle = p3rPrefs.getBool("shuf", false);
+        savedAlwaysOn = p3rPrefs.getBool("aon", false);
         savedTrack = p3rPrefs.getUShort("trk", 0);
+        savedFolderIdx = p3rPrefs.getUShort("fld", 0);
+        savedResumePos = p3rPrefs.getULong("pos", 0);
+        pendingResumePos = savedResumePos;
 
         currentVolume = savedVolume;
         currentEQIdx = savedEQIdx;
         currentUIMode = (UIMode)savedUIMode;
         isShuffleMode = savedShuffle;
+        alwaysOnDisplay = savedAlwaysOn;
         p3rPrefs.end();
     }
 
     bool k4HeldAtBoot = (digitalRead(PIN_BTN_MODE_REPEAT) == LOW);
 
-    tft.setBrightness(0); // Set brightness 0 before init() to avoid brief default-127 PWM flash
-    tft.init();
-    tft.setRotation(1);   // Landscape 284x76
+    initST7789P3AfterGlitchFreePOR();
     canvas.createSprite(284, 76);
 
     sdSPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
-    sdMounted = SD.begin(PIN_SD_CS, sdSPI, 20000000UL);
+    pinMode(PIN_SD_MISO, INPUT_PULLUP);
+    sdMounted = SD.begin(PIN_SD_CS, sdSPI, 10000000UL);
+    if (!sdMounted) {
+        delay(50);
+        sdMounted = SD.begin(PIN_SD_CS, sdSPI, 4000000UL);
+    }
+    sdcard_type_t rawCardType = CARD_NONE;
+    uint32_t rawCardMB = 0;
+    if (!sdMounted) {
+        uint8_t pdrv = sdcard_init(PIN_SD_CS, &sdSPI, 4000000);
+        if (pdrv != 0xFF) {
+            rawCardType = sdcard_type(pdrv);
+            uint64_t bytes = (uint64_t)sdcard_num_sectors(pdrv) * (uint64_t)sdcard_sector_size(pdrv);
+            rawCardMB = (uint32_t)(bytes / (1024ULL * 1024ULL));
+            sdcard_uninit(pdrv);
+        }
+    }
 
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
     if ((reqUsbMsc || k4HeldAtBoot) && sdMounted) {
         suppressInitialK4Hold = k4HeldAtBoot;
         mountUSBMSCOnBoot();
         lastUserActivityMs = millis();
-        setCpuFrequencyMhz(160);
         return;
     }
 #endif
@@ -1161,10 +1649,29 @@ void setup() {
     audio.setTone(eq.bassDb, eq.midDb, eq.trebleDb);
 
     scanSDPlaylist();
+    bool hasRealTracks = (!playlist.empty() && !playlist[0].path.isEmpty());
+    if (!hasRealTracks) {
+        uint16_t bg = getLcdBgColor();
+        uint16_t ink = getLcdInkColor();
+        canvas.fillScreen(bg);
+        canvas.setTextColor(ink, bg);
+        canvas.setFont(&fonts::FreeSansBold9pt7b);
+        if (sdMounted) {
+            canvas.drawString("SD MOUNTED (FAT32)", 10, 14);
+            canvas.drawString("0 MP3/FLAC ON SD CARD", 10, 42);
+        } else if (rawCardType != CARD_NONE) {
+            canvas.drawString("SD CARD OK (" + String(rawCardMB) + "MB)", 10, 14);
+            canvas.drawString("NEED FAT32 FORMAT!", 10, 42);
+        } else {
+            canvas.drawString("SD SPI INIT FAILED", 10, 14);
+            canvas.drawString("CHECK CARD / J2 PINS", 10, 42);
+        }
+        canvas.pushSprite(0, 0);
+        delay(3000);
+    }
     size_t startTrack = (!playlist.empty()) ? ((size_t)savedTrack % playlist.size()) : 0;
-    triggerTrackSwitch(startTrack, +1, false);
+    triggerTrackSwitch(startTrack, +1, false, savedResumePos);
     lastUserActivityMs = millis();
-    setCpuFrequencyMhz(160);
 }
 
 void loop() {
@@ -1185,10 +1692,44 @@ void loop() {
         volOverlayActive = false;
         uiDirty = true;
     }
+    if (toastExpireMs != 0 && (int32_t)(nowMs - toastExpireMs) >= 0) {
+        toastExpireMs = 0;
+        uiDirty = true;
+    }
 
     if (currentMode == MODE_SD_HIFI_PLAYER && !pendingDeepSleep) {
+        if (sleepTimerMinutes > 0 && sleepTimerDeadlineMs != 0 && (int32_t)(nowMs - sleepTimerDeadlineMs) >= 0) {
+            sleepTimerMinutes = 0;
+            sleepTimerDeadlineMs = 0;
+            pendingDeepSleep = true;
+            enterDeepSleepPowerOff();
+            return;
+        }
+
+        if (!isPlaying) {
+            setSafeCpuFreq(80);
+        } else {
+            setSafeCpuFreq(160); // Keep 480MHz BBPLL locked while I2S runs on PLL_F160M
+        }
+
         bool wasPlayingBeforeAudioLoop = isPlaying;
-        audio.loop();
+        if (wasPlayingBeforeAudioLoop) {
+            audio.loop();
+            if (audio.isRunning()) {
+                uint32_t pumpStart = millis();
+                if (!trackDecodedValid) {
+                    for (int k = 0; k < 128 && !trackDecodedValid && audio.isRunning() && (millis() - pumpStart < 15); k++) {
+                        audio.loop();
+                    }
+                } else {
+                    int maxIters = isPageRolling ? 12 : 6;
+                    uint32_t maxMs = isPageRolling ? 8 : 4;
+                    for (int k = 0; k < maxIters && audio.isRunning() && (millis() - pumpStart < maxMs); k++) {
+                        audio.loop();
+                    }
+                }
+            }
+        }
         if (wasPlayingBeforeAudioLoop && !isPageRolling && !trackDecodedValid && !sdReadErrState &&
             !trackFinishedFlag && !trackFailurePending &&
             !playlist.empty() && !playlist[currentTrackIdx].path.isEmpty()) {
@@ -1203,13 +1744,21 @@ void loop() {
 
     if (pendingDeepSleep) return;
 
-    // Auto-sleep TFT + cut backlight after 15s idle (any button wakes immediately)
-    if (!isDisplaySleeping && currentMode == MODE_SD_HIFI_PLAYER && (nowMs - lastUserActivityMs > 15000)) {
+    // Auto-sleep TFT + cut backlight after 10s idle unless Always-On Display is enabled (any button wakes immediately)
+    if (!alwaysOnDisplay && !isDisplaySleeping && currentMode == MODE_SD_HIFI_PLAYER && (nowMs - lastUserActivityMs > P3R_SCREEN_SLEEP_MS)) {
         isDisplaySleeping = true;
         isPageRolling = false;
         rollProgress = 0.0f;
         tft.setBrightness(0);
         tft.sleep();
+    }
+
+    // Auto deep-sleep (<0.05mA) if paused & unattended for 3 minutes (unless Always-On Display is enabled)
+    if (currentMode == MODE_SD_HIFI_PLAYER && !isPlaying && !alwaysOnDisplay && !sdReadErrState &&
+        pausedSinceMs != 0 && (nowMs - pausedSinceMs >= P3R_PAUSE_DEEPSLEEP_MS) &&
+        (nowMs - lastUserActivityMs >= P3R_PAUSE_DEEPSLEEP_MS)) {
+        enterDeepSleepPowerOff();
+        return;
     }
 
     if (currentMode == MODE_SD_HIFI_PLAYER && !sdReadErrState &&
@@ -1221,6 +1770,7 @@ void loop() {
         } else {
             trackFinishedFlag = false;
             if (!playlist.empty() && !playlist[currentTrackIdx].path.isEmpty() && !trackDecodedValid) {
+                lastFailCode = 4;
                 handleAudioTrackFailure();
                 if (!sdReadErrState && trackFailurePending) {
                     trackFailurePending = false;
@@ -1235,12 +1785,13 @@ void loop() {
     if (currentMode == MODE_SD_HIFI_PLAYER && isPlaying && !isPageRolling && !sdReadErrState &&
         !trackFinishedFlag && !trackFailurePending &&
         !playlist.empty() && !playlist[currentTrackIdx].path.isEmpty()) {
-        if (!audio.isRunning() || (!trackDecodedValid && trackActiveDecodeMs >= 3000)) {
+        if (!audio.isRunning() || (!trackDecodedValid && trackActiveDecodeMs >= 15000)) {
+            lastFailCode = !audio.isRunning() ? 2 : 3;
             handleAudioTrackFailure();
         }
     }
 
-    if (currentMode == MODE_SD_HIFI_PLAYER && isPlaying && !isPageRolling && !playlist.empty()) {
+    if (currentMode == MODE_SD_HIFI_PLAYER && isPlaying && !isPageRolling && !playlist.empty() && !isDisplaySleeping) {
         if (!playlist[currentTrackIdx].path.isEmpty()) {
             uint32_t audioSec = audio.getAudioCurrentTime();
             if (audioSec != elapsedSec) {
@@ -1259,10 +1810,17 @@ void loop() {
 
     // Event-driven / on-demand TFT SPI push (avoids redundant 60fps SPI writes when paused or USB disk idle)
     bool animActive = !isDisplaySleeping && (isPageRolling || (currentMode == MODE_SD_HIFI_PLAYER && isPlaying));
-    if (!isDisplaySleeping && (uiDirty || (animActive && (nowMs - lastFrameMs >= 16)))) {
+    uint32_t frameIntervalMs = isPageRolling ? 20 : 60;
+    if (!isDisplaySleeping && (uiDirty || (animActive && (nowMs - lastFrameMs >= frameIntervalMs)))) {
         lastFrameMs = nowMs;
         uiDirty = false;
         updateAudioReactiveBars(nowMs);
         renderP3ROpeningExactUI();
+        if (currentMode == MODE_SD_HIFI_PLAYER && isPlaying && audio.isRunning()) {
+            audio.loop();
+        }
+    }
+    if (currentMode == MODE_SD_HIFI_PLAYER && !isPlaying && isDisplaySleeping && !pendingDeepSleep) {
+        delay(15);
     }
 }

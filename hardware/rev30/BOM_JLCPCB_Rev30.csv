@@ -1,0 +1,37 @@
+﻿Comment,Designator,Footprint,LCSC Part #,Library Type,Qty,Est RMB (1pc),Function / Engineering Notes
+STM32L496RGT6,U1,LQFP-64_10x10mm_P0.5mm,C124720,Extended,1,28.00,"Ultra-low-power ARM Cortex-M4F 80MHz, 1MB Flash, 320KB SRAM, 2xSAI, SDMMC1, USB OTG FS w/ ROM DFU (37uA/MHz)"
+CS43131-CNZR,U2,QFN-40-EP_5x5mm_P0.4mm,C965907,Extended,1,24.00,"Cirrus Logic MasterHIFI 32-bit DAC + Class-H Direct-Drive Headphone Amp (130dB DNR, <0.6uVrms noise, ~12mW/~4mA)"
+TP4056,U3,ESOP-8_150mil,C16581,Basic,1,0.50,1A Linear Li-Ion Charger (R1=4.7k sets 255mA safe charge current for 420mAh 601260 cell)
+TLV62569DBVR,U4,SOT-23-5,C141836,Extended,1,1.20,"2A High-Efficiency (>92%) Synchronous Buck Converter -> cool 3V3_DIG rail (35uA Iq, zero LDO heat)"
+TPS7A2018PDBVR,"U5,U6",SOT-23-5,C963430,Extended,2,3.00,"Ultra-Low-Noise 1.8V 300mA LDO (6uVrms, 95dB PSRR): U5=1V8_AVDD (CS43131 VA/VCP), U6=1V8_DVDD (VD/VL)"
+SN74AVC4T245PWR,U7,TSSOP-16,C81461,Extended,1,1.50,4-Bit Dual-Supply High-Speed Level Shifter (3.3V->1.8V unidirectional for SAI1 MCLK/SCK/FS/SD -> CS43131)
+PCA9306DCUR,U8,VSSOP-8,C33196,Extended,1,1.20,Dual Bidirectional I2C Voltage-Level Translator (3.3V <-> 1.8V for I2C1 SCL/SDA -> CS43131)
+USBLC6-2SC6,U9,SOT-23-6,C7519,Basic,1,0.40,USB 2.0 FS D+/D- & VBUS Low-Capacitance ESD Protection Array
+AO3401A,"Q1,Q2,Q3",SOT-23,C15127,Basic,3,0.60,"P-MOSFET: Q1=TFT Backlight PWM, Q2=Ideal-Diode VBAT/USB Power-Path ORing, Q3=3V3_PERI (TFT+SD) Power Gate"
+1N5819WS,D1,SOD-323,C191023,Basic,1,0.10,USB 5V Input Schottky Diode (Power-Path Isolation)
+SWPA3015S2R2NT,L1,IND-SMD_3.0x3.0mm,C19734,Basic,1,0.50,2.2uH 2.1A Shielded Power Inductor for TLV62569 3V3_DIG Synchronous Buck
+BLM18AG601SN1D,"FB1,FB2,FB3",0603,C19330,Basic,3,0.30,"600R@100MHz Ferrite Beads: FB1=VSYS->CS43131_VP, FB2=VSYS->U5_AVDD_IN, FB3=3V3_PERI->TF-01A_VDD"
+X50328MSB2GI (8MHz),Y1,OSC-SMD_5.0x3.2mm_2P,C115962,Basic,1,0.80,8.000MHz +/-10ppm Crystal for STM32 HSE (USB 48MHz + PLLSAI1 11.2896/12.288MHz Audio MCLK)
+Q13FC13500004 (32.768kHz),Y2,OSC-SMD_3.2x1.5mm_2P,C32346,Basic,1,0.70,32.768kHz 12.5pF RTC Crystal for ultra-low-power Sleep Timer & Standby Wake
+KT-0603R,LED1,0603,C2286,Basic,1,0.10,"TP4056 Red Charging Indicator LED (USB_5V powered only, visible under Part 04 -X shoulder)"
+TYPE-C-31-M-12,J1,USB-C-SMD_TYPE-C-31-M-12,C165948,Extended,1,1.00,"16-Pin USB-C Receptacle on Mainboard Top Edge (Z=108.2mm; supports Charging, USB MSC, and ROM USB DFU Flashing!)"
+TF-01A,J2,TF-SMD_TF-01A,C91145,Extended,1,1.50,"Push-Push MicroSD Slot (BOTTOM side, NATIVELY ROTATED 90 deg vertical, mouth +Z -> clears Part 04 by +1.81mm!)"
+PJ-320D-SMT,J3,AUDIO-SMD_PJ-320D,C22459515,Extended,1,1.20,"3.5mm Stereo SMD Headphone Jack on Mainboard Top -X Wing (cx=-13.10mm, cy=+2.40mm, Z=94.0..108.2mm)"
+FPC-05F-8PH20,J4,FPC-SMD_8P-P0.50,C2856797,Extended,1,0.80,8-Pin 0.5mm Bottom-Contact Flip FPC Socket for existing 2.25in 284x76 ST7789P3 TFT (Top Z=34.0..35.5mm)
+TS263065A,"SW1,SW2,SW3,SW4",KEY-SMD_3.0x2.6x0.65,C49023761,Extended,4,1.20,Ultra-Thin Rear Tactile Switches on Breakaway 6x32mm Strip (Natural wire order SW4 top .. SW1 bottom)
+4.7k,R1,0603,C23162,Basic,1,0.05,TP4056 PROG Resistor (255mA charge current)
+5.1k,"R2,R3",0603,C23186,Basic,2,0.05,USB-C CC1/CC2 5.1k Pull-Downs (enables C-to-C charging & data)
+10k,"R4,R5,R6,R7,R8,R9,R10,R11,R12,R13",0603,C25804,Basic,10,0.20,"10k Pull-ups/downs: NRST, BOOT0 pull-down, Q1/Q3 gates, TFT_CS, SD_CS, SW1..SW4 pull-ups"
+2.2k,"R14,R15,R16,R17",0603,C4190,Basic,4,0.10,I2C1 Pull-ups (3.3V side & 1.8V side of PCA9306 for CS43131)
+470k / 100k,"R18,R19",0603,C25803,Basic,4,0.10,TLV62569 FB divider (450k/100k -> 3.30V using 100k + 470k/1M parallel or 100k+330k+120k) & VBAT 1:1 ADC divider (2x100k)
+470k,R20,0603,C23178,Basic,1,0.05,"TLV62569 Feedback Upper Resistor (with R21=105k/100k sets VOUT=3.30V, Vfb=0.60V: Rtop=450k -> use 470k // 10M or 470k + 104k)"
+10R,R22,0603,C22859,Basic,1,0.05,TFT 4-LED Backlight Current-Limiting Resistor (Q1 Drain -> LEDA)
+33R,"R23,R24,R25,R26",0603,C23140,Basic,4,0.10,Series damping resistors on SAI1 MCLK/SCK/FS/SD (reduces EMI edge ringing near CS43131)
+1k,"R27,R28",0603,C21190,Basic,2,0.05,LED1 CHRG limit resistor & Q2 Gate pull-down
+200k,R29,0603,C25811,Basic,1,0.05,PCA9306 EN/VREF2 bias resistor (per TI datasheet)
+100nF,"C1,C2,C3,C4,C5,C6,C7,C8,C9,C10,C11,C12",0603,C14663,Basic,12,0.30,"100nF 50V X7R Decoupling: STM32 VDD/VDDA/VDDUSB (x5), CS43131 VA/VD/VL/VP (x4), U7/U8, TFT, VBAT_ADC"
+22uF,"C13,C14,C15,C16,C17,C18",0603,C59461,Basic,6,0.90,"22uF 6.3V X5R Bulk Caps: TLV62569 OUT (x2), TF-01A VDD (x1 - fixes SD noise!), 1V8_AVDD (x1), 1V8_DVDD (x1), VSYS (x1)"
+4.7uF,"C19,C20,C21,C22,C23,C24",0603,C19666,Basic,6,0.50,"4.7uF 16V X5R: CS43131 Charge-Pump Flying Cap (FLYP-FLYN), +VCP_FILT, -VCP_FILT, VCP, VREF_FILT, STM32 VBAT"
+10uF,"C25,C26,C27,C28",0603,C19702,Basic,4,0.40,"10uF 10V X5R: VBAT input (x2), CS43131 VP input (x1), USB_5V input (x1)"
+1uF,"C29,C30,C31,C32",0603,C15849,Basic,4,0.20,"1uF 50V X5R: U5/U6 TPS7A2018 input caps (x2), TFT_RST RC (x1), CS43131 FILT+ (x1)"
+22pF,"C33,C34,C35,C36",0603,C1653,Basic,4,0.10,Crystal load capacitors: Y1 8MHz (2x22pF) & Y2 32.768kHz (2x22pF -> 12.5pF CL match)

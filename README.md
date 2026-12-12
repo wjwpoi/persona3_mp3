@@ -1,12 +1,19 @@
-# 🎧 Persona 3 Reload (P3R) 主角 MP3 随身听 1:1 复刻开源工程 (Rev 2.7)
+# 🎧 Persona 3 Reload (P3R) 主角 MP3 随身听 1:1 复刻开源工程 (Rev 2.7/2.8 → Rev 3.0 规划已归档)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-00e5ff.svg)](LICENSE)
-[![Revision: Rev 2.7 Verified](https://img.shields.io/badge/Hardware%20%26%20CAD-Rev%202.7%20Verified-10b981.svg)](plan.md)
-[![Manufacturing: JLCPCB Economic SMT + CNC](https://img.shields.io/badge/Manufacturing-嘉立创单面经济型SMT%20%2B%20CNC-1e90ff.svg)](docs/REV2_LCEDA_SCHEMATIC_AND_PCB_GUIDE.md)
+[![Rev 3.0 Ready](https://img.shields.io/badge/Rev%203.0-STM32L496%20%2B%20CS43131%20Ready-6366f1.svg)](docs/REV3_ARCHITECTURE_AND_PICKUP_GUIDE.md)
+[![Rev 2.7/2.8 Baseline](https://img.shields.io/badge/Rev%202.7%2F2.8-ESP32--S3%20Archived-10b981.svg)](docs/REV2_LCEDA_SCHEMATIC_AND_PCB_GUIDE.md)
 
 > **"MEMENTO MORI // FULL MOON FULL LIFE"**
-> 本项目严格按 **P3R 官方片头与剧场版 1:1 比例（`Φ24.0mm × 117.5mm` 主筒，含加固居中挂绳耳 `122.0mm`；深色帽/银筒比 `25.0 / 74.5 = 0.336`，精准还原 `0.327..0.350` 官模比例）** 复刻结城理胸前标志性的深色顶帽（带 **`-X` 侧肩 3.5mm 耳机台阶突起** ＋ 银色主体筒）MP3 随身听，搭配 **2.25 寸 `76×284` 竖条 IPS LCD (`ST7789P3`)** 与 **Sony NW-S200 风格 Hi-Fi 无损解码耳放链路**。
-> **Rev 2.7 已完成全部多轮零信任回归审查清零：`06` 在 `Z>84.5mm` 彻底退让掉上段承托台肩防撞 `-7.62mm` 焊点、`TF-01A` 按真实 `14.50mm` 深度消除双层胶带冲突、补全 `J2/C14/R8/SW1..4` 全网表与 `K1..K4` 物理次序、完善固件 24-bit/坏文件/熄屏切歌防护并同步 284×76 网页 UI 仿真器。**
+>
+> ### 🚀 后续复工请直接从 **Rev 3.0** 入手！
+> 经过 Rev 2.7/2.8 实机验证，已确认旧版架构（`ESP32-S3` + 单路线性 LDO `AP2112K` + `HT4832 96dB` 耳放 + 2 层板）存在**本底噪声偏大、机身明显发热、续航难破 20 小时**以及 **TF 卡顶蓝盖/树脂件公差偏紧** 等硬件级局限。
+> **Rev 3.0 完整复工材料已全部准备完毕并归档进本仓库**（**100% 复用现有 CNC 铝壳 `01/04/05`、镜片 `02`、284×76 屏幕与 420mAh 电池**）：
+> - 📘 **总架构、引脚表、功耗预算与复工一步步清单**：[`docs/REV3_ARCHITECTURE_AND_PICKUP_GUIDE.md`](docs/REV3_ARCHITECTURE_AND_PICKUP_GUIDE.md)
+> - 🔌 **Rev 3.0 4 层板物料表（36 项立创核验 C 码）、坐标表、1:1 板框 DXF 与布局图**：[`hardware/rev30/`](hardware/rev30/)（`STM32L496RGT6` + `CS43131-CNZR 130dB` + 双 `TPS7A2018` + `TLV62569` Buck + 底层原生竖装 `TF-01A`；`<0.6 µVrms` 零底噪、`<60 mW` 冰凉、`23–28h` 续航）
+> - 🧩 **3 个已校验 0 破面的 Rev 3.0 修正版树脂 STL**（扩清间隙不卡死的 `03` 按钮、自带走线槽与松配合的 `06` 内托、`07` 耳机孔底盖）：[`cad/stl/rev30/`](cad/stl/rev30/)
+> - 💻 **Rev 3.0 STM32L496 + CS43131 PlatformIO 固件工程**（原生 USB-C DFU 免烧录器、128KB SRAM 预读缓冲、`<2 µA` STANDBY 关机）：[`firmware_rev3/`](firmware_rev3/)
+> - 📦 **Rev 2.7/2.8 实机最终干净版 ESP32-S3 固件**（已含软启动防重启、暂停停 I2S、熄屏一键唤醒并执行、中日文字库、断点续播、睡眠定时）：[`firmware/`](firmware/)
 
 ---
 
